@@ -1,0 +1,56 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+// DDC/CI packet helpers. No I/O and no kernel dependencies so they can be
+// unit-tested on the host.
+namespace dhddc {
+struct Value {
+    bool valid = false;
+    uint16_t current = 0;
+    uint16_t maximum = 0;
+};
+
+inline void getPacket(uint8_t code, uint8_t (&packet)[5]) {
+    packet[0] = 0x51;
+    packet[1] = 0x82;
+    packet[2] = 0x01;
+    packet[3] = code;
+    packet[4] = 0x6e;
+    for (unsigned i = 0; i < 4; i++) packet[4] ^= packet[i];
+}
+
+inline bool setPacket(uint8_t code, uint16_t value, uint8_t (&packet)[7]) {
+    packet[0] = 0x51;
+    packet[1] = 0x84;
+    packet[2] = 0x03;
+    packet[3] = code;
+    packet[4] = static_cast<uint8_t>(value >> 8);
+    packet[5] = static_cast<uint8_t>(value);
+    packet[6] = 0x6e;
+    for (unsigned i = 0; i < 6; i++) packet[6] ^= packet[i];
+    return true;
+}
+
+inline Value decode(const uint8_t *reply, size_t size, uint8_t code) {
+    Value value;
+    if (!reply || size != 11) return value;
+    if (reply[0] != 0x6e || reply[1] != 0x88 || reply[2] != 0x02) return value;
+    if (reply[3] != 0 || reply[4] != code || reply[5] != 0) return value;
+    uint8_t sum = 0x50;
+    for (size_t i = 0; i < size; i++) sum ^= reply[i];
+    if (sum) return value;
+    const uint16_t maximum = static_cast<uint16_t>((reply[6] << 8) | reply[7]);
+    const uint16_t current = static_cast<uint16_t>((reply[8] << 8) | reply[9]);
+    if (!maximum || current > maximum) return value;
+    value.valid = true;
+    value.current = current;
+    value.maximum = maximum;
+    return value;
+}
+
+inline unsigned percent(uint16_t current, uint16_t maximum) {
+    if (!maximum || current > maximum) return 0;
+    return (static_cast<unsigned>(current) * 100 + maximum / 2) / maximum;
+}
+}

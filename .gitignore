@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+**/.DS_Store
+._*
+
+# Build outputs
+DisplayHelper/driver/build/
+DisplayHelper/driver/vendor/
+
+# Local runtime/test artifacts
+dist/
+work/
+*.img
+*.zip
+*.log
+
+# Compiled tools (sources are tracked)
+tools/ddcprobe
+
+# Editor/index
+.codegraph/
+.vscode/
+.idea/
