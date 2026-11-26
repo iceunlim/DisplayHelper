@@ -53,4 +53,11 @@ inline unsigned percent(uint16_t current, uint16_t maximum) {
     if (!maximum || current > maximum) return 0;
     return (static_cast<unsigned>(current) * 100 + maximum / 2) / maximum;
 }
+
+// 系统 UI 用 0–100 的百分比，显示器原始值以各自的 maximum 为准。
+inline unsigned rawFromPercent(unsigned uiPercent, unsigned maximum) {
+    if (uiPercent > 100) uiPercent = 100;
+    if (!maximum) return 0;
+    return (maximum * uiPercent + 50) / 100;
+}
 }

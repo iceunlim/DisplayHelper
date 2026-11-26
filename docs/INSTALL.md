@@ -63,7 +63,7 @@ ioreg -lw0 -c AppleDisplay | grep -E 'brightness|DisplayHelperBrightnessRange'
 
 预期：
 
-- `org.displayhelper.driver (0.1.13)` 已加载；
+- `org.displayhelper.driver (0.1.14)` 已加载；
 - `DisplayHelperBrightnessRange` 存在；
 - 控制中心亮度滑条可用；
 - 加 `-dhaudio` 后出现 RV300 音量滑条。

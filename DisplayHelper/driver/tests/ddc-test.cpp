@@ -20,6 +20,14 @@ int main() {
     const unsigned char expectedSet[] = {0x51, 0x84, 0x03, 0x62, 0x00, 0x1e, 0xc4};
     assert(!memcmp(set, expectedSet, sizeof(set)));
 
+    // 写路径用请求百分比直接换算，不再读回；量程与钳位必须稳定。
+    assert(dhddc::rawFromPercent(0, 100) == 0);
+    assert(dhddc::rawFromPercent(100, 100) == 100);
+    assert(dhddc::rawFromPercent(50, 255) == 128);
+    assert(dhddc::rawFromPercent(1, 255) == 3);
+    assert(dhddc::rawFromPercent(150, 100) == 100);
+    assert(dhddc::rawFromPercent(50, 0) == 0);
+
     unsigned char target[128] = {0};
     target[8] = 0x4a; target[9] = 0xcd; target[10] = 0x40; target[11] = 0x27;
     assert(dhtarget::matches(false, target, sizeof(target)));

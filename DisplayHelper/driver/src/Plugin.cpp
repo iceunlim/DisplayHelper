@@ -49,25 +49,45 @@ EngineStartFn origEngineStart = nullptr;
 bool trace = false;
 bool targetAll = false;
 bool audioEnabled = true;
-bool pollEnabled = true;
-unsigned pollMs = 5000;
 
 IOLock *stateLock = nullptr;
 IOLock *ddcLock = nullptr;
-thread_call_t refreshCall = nullptr;
 thread_call_t writeCall = nullptr;
 thread_call_t audioWriteCall = nullptr;
-thread_call_t pollCall = nullptr;
+thread_call_t primeCall = nullptr;
 
 IOService *gDisplay = nullptr;
 IOService *gFrame = nullptr;
 IOService *gIface = nullptr;
-IOService *gRefreshDisplay = nullptr;
+
+// DDC 读必须等显示器回复（Get VCP 的 minReplyDelay），整个事务占住显示管线锁：
+// 实测本机单次读约 47ms，写（无回复事务）约 3ms。占锁期间光标和画面更新被阻塞，
+// 表现为可见的卡顿。因此运行期不做任何轮询读，量程只在开机早期读一次并缓存。
+unsigned brightnessMax = 100;
+unsigned audioMax = 100;
+unsigned lastBrightness = 0;
+bool brightnessValueValid = false;
+// 是否已经从显示器读回过真实值。写入（包括 CoreBrightness 登录时推过来的值）
+// 不能代表硬件状态，只有成功读一次才算；否则读重试会被提前终止。
+bool hardwareReadOk = false;
+unsigned primeAttempts = 0;
+// 重新枚举时强制读一次（即使已有缓存值）；开机自动重试则在拿到可信值后停止。
+bool primeForce = false;
+UInt64 lastAttachReadNs = 0;
+
+IOService *diagService = nullptr;
+char diagLog[1024] = {};
+unsigned diagLogLen = 0;
+unsigned doUpdateCount = 0;
+// DDC 读失败阶段：0=成功 1=符号缺失 2=端点发现失败 3=startIO 失败 4=事务失败 5=回复解码失败
+unsigned ddcStage = 6;
+IOReturn ddcStatus = 0;
+unsigned ddcReplyBytes = 0;
+UInt64 lastDiagPublishNs = 0;
 
 unsigned pendingBrightness = 0;
 bool pendingBrightnessValid = false;
 bool brightnessBusy = false;
-UInt64 lastRefreshNs = 0;
 
 unsigned cachedVolume = 50;
 bool cachedMute = false;
@@ -78,6 +98,9 @@ bool audioPendingVolumeValid = false;
 bool audioPendingMute = false;
 bool audioPendingMuteValid = false;
 
+IONotifier *audioNotifier = nullptr;
+thread_call_t audioScanCall = nullptr;
+unsigned audioScanAttempts = 0;
 IOService *audioEngineService = nullptr;
 IOAudioControl *audioVolumeControl = nullptr;
 IOAudioControl *audioMuteControl = nullptr;
@@ -250,9 +273,10 @@ public:
 };
 
 bool ddcRead(uint8_t code, uint16_t &current, uint16_t &maximum) {
-    if (!startIO || !fbLock || !fbUnlock || !ddcLock) return false;
+    if (!startIO || !fbLock || !fbUnlock || !ddcLock) { ddcStage = 1; return false; }
     IOLockLock(ddcLock);
     bool ok = false;
+    ddcStage = 2;
     if (refreshEndpoint()) {
         uint8_t send[5];
         uint8_t reply[11] = {0};
@@ -269,14 +293,24 @@ bool ddcRead(uint8_t code, uint16_t &current, uint16_t &maximum) {
         request.replyBytes = sizeof(reply);
         clock_interval_to_absolutetime_interval(40, 1000000, &request.minReplyDelay);
         FrameGuard guard(gFrame);
+        ddcStage = 7;
         if (guard.valid()) {
             IOReturn status = startIO(gIface, &request);
-            if (status == kIOReturnSuccess && request.result == kIOReturnSuccess) {
+            ddcStatus = status;
+            ddcReplyBytes = request.replyBytes;
+            if (status != kIOReturnSuccess) {
+                ddcStage = 3;
+            } else if (request.result != kIOReturnSuccess) {
+                ddcStage = 4;
+            } else {
                 auto value = dhddc::decode(reply, request.replyBytes, code);
                 if (value.valid) {
                     current = value.current;
                     maximum = value.maximum;
                     ok = true;
+                    ddcStage = 0;
+                } else {
+                    ddcStage = 5;
                 }
             }
         }
@@ -372,6 +406,7 @@ bool publishBrightness(IOService *display, unsigned value) {
     if (range) range->release();
     if (parameters) parameters->release();
     if (property) property->release();
+    if (ok) lastBrightness = value;
     if (ok && trace) IOLog("DisplayHelper: published brightness=%u\n", value);
     return ok;
 }
@@ -392,27 +427,25 @@ bool updateBrightnessValue(IOService *display, unsigned value) {
     }
     if (property) property->release();
     if (!updated) return publishBrightness(display, value);
+    lastBrightness = value;
+    brightnessValueValid = true;
     notifyBrightness(display);
     return true;
 }
 
-unsigned currentBrightness(IOService *display) {
-    if (!display) return ~0u;
+void diagAppend(IOService *display, const char *text);
+
+bool hasOwnedBrightness(IOService *display) {
+    if (!display) return false;
     OSObject *property = display->copyProperty("IODisplayParameters");
     auto *parameters = OSDynamicCast(OSDictionary, property);
     auto *range = parameters ? OSDynamicCast(OSDictionary, parameters->getObject(kBrightness)) : nullptr;
-    auto *number = range && ownedRange(range) ? OSDynamicCast(OSNumber, range->getObject("value")) : nullptr;
-    unsigned value = number ? number->unsigned32BitValue() : ~0u;
+    const bool ours = ownedRange(range);
     if (property) property->release();
-    return value > 100 ? ~0u : value;
+    return ours;
 }
 
-unsigned brightnessTarget(unsigned uiPercent, uint16_t maximum) {
-    if (uiPercent > 100) uiPercent = 100;
-    if (!maximum) return 0;
-    return (static_cast<unsigned>(maximum) * uiPercent + 50) / 100;
-}
-
+// 0–100 的 UI 百分比换算成显示器原始值见 dhddc::rawFromPercent。
 void brightnessWorker(thread_call_param_t, thread_call_param_t) {
     IOLockLock(stateLock);
     brightnessBusy = true;
@@ -427,22 +460,15 @@ void brightnessWorker(thread_call_param_t, thread_call_param_t) {
     IOLockUnlock(ddcLock);
 
     if (display && haveRequest) {
-        uint16_t current = 0, maximum = 0;
-        if (ddcRead(0x10, current, maximum) && maximum) {
-            const unsigned target = brightnessTarget(requested, maximum);
-            if (current != target) ddcWrite(0x10, static_cast<uint16_t>(target));
-
-            IOLockLock(stateLock);
-            const bool more = pendingBrightnessValid;
-            IOLockUnlock(stateLock);
-            if (!more) {
-                uint16_t after = 0, afterMax = 0;
-                if (ddcRead(0x10, after, afterMax)) {
-                    const unsigned percent = dhddc::percent(after, afterMax);
-                    if (!updateBrightnessValue(display, percent)) publishBrightness(display, percent);
-                }
-            }
-        }
+        // 只写不读：Set VCP 不需要回复事务，一次约 3ms；读回一次约 47ms，
+        // 且会占住显示管线锁造成可见卡顿，所以 UI 直接采用请求值。
+        const unsigned target = dhddc::rawFromPercent(requested, brightnessMax);
+        char line[64];
+        const bool wrote = ddcWrite(0x10, static_cast<uint16_t>(target));
+        snprintf(line, sizeof(line), "W req=%u raw=%u ok=%d; ", requested, target, wrote ? 1 : 0);
+        diagAppend(display, line);
+        if (wrote)
+            if (!updateBrightnessValue(display, requested)) publishBrightness(display, requested);
     }
 
     IOLockLock(stateLock);
@@ -468,43 +494,87 @@ void queueBrightness(unsigned value) {
     if (enter && writeCall) thread_call_enter(writeCall);
 }
 
-void queueRefresh(IOService *display) {
-    if (!display || !refreshCall) return;
+// Windows / Linux 在"发现自己挂上了显示器"时会读一次当前值（开机、热插拔、
+// 重新枚举都算），之后只写不读。这里用同样的模型：重枚举时补一次读，
+// 30 秒限流，避免参数反复丢失时退化成轮询。
+UInt64 lastReadAttemptNs = 0;
+
+// 读取限流：事件可能成串到来（接口注册、doUpdate 连发），用时间窗合并。
+bool readRateAllowed(UInt64 intervalNs) {
     UInt64 now = 0;
     clock_get_uptime(&now);
     UInt64 ns = 0;
     absolutetime_to_nanoseconds(now, &ns);
     IOLockLock(stateLock);
-    if (pendingBrightnessValid || brightnessBusy || (lastRefreshNs && ns > lastRefreshNs && ns - lastRefreshNs < 2000000000ULL)) {
-        IOLockUnlock(stateLock);
-        return;
-    }
-    lastRefreshNs = ns;
-    if (gRefreshDisplay) gRefreshDisplay->release();
-    gRefreshDisplay = display;
-    gRefreshDisplay->retain();
+    const bool allowed = !lastReadAttemptNs ||
+                         (ns > lastReadAttemptNs && ns - lastReadAttemptNs > intervalNs);
+    if (allowed) lastReadAttemptNs = ns;
     IOLockUnlock(stateLock);
-    thread_call_enter(refreshCall);
+    return allowed;
 }
 
-void refreshWorker(thread_call_param_t, thread_call_param_t) {
-    IOService *display = nullptr;
+bool attachReadAllowed() {
+    UInt64 now = 0;
+    clock_get_uptime(&now);
+    UInt64 ns = 0;
+    absolutetime_to_nanoseconds(now, &ns);
     IOLockLock(stateLock);
-    display = gRefreshDisplay;
-    gRefreshDisplay = nullptr;
+    const bool allowed = !lastAttachReadNs ||
+                         (ns > lastAttachReadNs && ns - lastAttachReadNs > 30000000000ULL);
+    if (allowed) lastAttachReadNs = ns;
     IOLockUnlock(stateLock);
-    if (!display) return;
-    if (isTargetDisplay(display)) {
-        uint16_t current = 0, maximum = 0;
-        if (ddcRead(0x10, current, maximum))
-            updateBrightnessValue(display, dhddc::percent(current, maximum));
+    return allowed;
+}
+
+// -dhtrace 下的诊断：日志在本机读不到，改为把 doUpdate 次数写进 registry，
+// 用 ioreg 就能判断"打开控制中心/显示器设置是否触发 doUpdate"。1 秒限频，
+// 避免属性写入本身引起额外调用。
+void publishDoUpdateCount(IOService *display) {
+    UInt64 now = 0;
+    clock_get_uptime(&now);
+    UInt64 ns = 0;
+    absolutetime_to_nanoseconds(now, &ns);
+    if (lastDiagPublishNs && ns > lastDiagPublishNs && ns - lastDiagPublishNs < 1000000000ULL) return;
+    lastDiagPublishNs = ns;
+    OSNumber *number = OSNumber::withNumber(doUpdateCount, 32);
+    if (!number) return;
+    // 写到父节点（IODisplayConnect）而不是 IODisplay 自己，避免属性变更反过来
+    // 影响 display 的更新流程，污染计数。
+    IORegistryEntry *parent = display->copyParentEntry(gIOServicePlane);
+    if (parent) {
+        parent->setProperty("DisplayHelperDoUpdateCount", number);
+        parent->release();
+    } else {
+        display->setProperty("DisplayHelperDoUpdateCount", number);
     }
-    display->release();
+    number->release();
 }
 
 bool updateHook(IOService *self) {
     bool result = origUpdate ? origUpdate(self) : false;
-    if (isTargetDisplay(self)) queueRefresh(self);
+    if (trace && isTargetDisplay(self)) {
+        doUpdateCount++;
+        publishDoUpdateCount(self);
+    }
+    if (!isTargetDisplay(self)) return result;
+    // 还没有从硬件读到过真实值：把 doUpdate 当成事件，异步补读一次（5 秒限流）。
+    // 读放在 worker 线程，不在 IODisplay 的调用线程上等 47ms。
+    if (!hardwareReadOk) {
+        if (primeCall && readRateAllowed(5000000000ULL)) {
+            primeAttempts = 0;
+            thread_call_enter(primeCall);
+        }
+        return result;
+    }
+    if (hasOwnedBrightness(self)) return result;
+    // 参数被系统清掉（HDR 切换、唤醒、热插拔、daemon 重启）：先立即用缓存值把滑条补回来，
+    // 再由 worker 异步读一次显示器真实值。
+    publishBrightness(self, brightnessValueValid ? lastBrightness : 50);
+    if (primeCall && attachReadAllowed()) {
+        primeAttempts = 0;
+        primeForce = true;
+        thread_call_enter(primeCall);
+    }
     return result;
 }
 
@@ -545,6 +615,8 @@ IOReturn propsHook(IOService *self, OSObject *properties) {
     return origProps ? origProps(self, properties) : kIOReturnUnsupported;
 }
 
+void primeBrightnessWorker(thread_call_param_t, thread_call_param_t);
+
 void igLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t address, size_t size) {
     if (id != igKext.loadIndex) return;
     startIO = reinterpret_cast<StartIO>(patcher.solveSymbol(id, "__ZN25IOFramebufferI2CInterface7startIOEP12IOI2CRequest", address, size));
@@ -565,8 +637,9 @@ void igLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t addre
         patcher.clearError();
         return;
     }
-    IOService *display = findTargetDisplay();
-    if (display) { queueRefresh(display); display->release(); }
+    // 开机第一次挂上显示器：读一次当前值；失败会继续重试直到成功或有界窗口用完。
+    primeAttempts = 0;
+    if (primeCall) thread_call_enter(primeCall);
     IOLog("DisplayHelper: IOGraphics hooks ready\n");
 }
 
@@ -586,34 +659,122 @@ void audioCacheWrite(unsigned volume, bool mute) {
     IOLockUnlock(stateLock);
 }
 
-struct AudioSyncArgs { unsigned volume; bool mute; };
-
-IOReturn audioWorkloopSync(OSObject *, void *arg0, void *, void *, void *) {
-    auto *args = static_cast<AudioSyncArgs *>(arg0);
-    if (!args) return kIOReturnBadArgument;
-    if (audioVolumeControl && hardwareValueChanged) {
-        OSNumber *number = OSNumber::withNumber(static_cast<unsigned long long>(args->volume), 32);
-        if (number) { hardwareValueChanged(audioVolumeControl, number); number->release(); }
+// 开机早期的 DDC 读：WindowServer 接管画面之前完成，用户看不到这一帧延迟。
+// 读失败说明显示器 DDC 还没就绪，开机路径有限次重试（最多 5 次、间隔 2s）；
+// 重枚举路径不重试。最终仍失败就保留缓存值（没有缓存时用 50），保证滑条存在。
+// 开机阶段的事件日志。IOLog 在本机读不到（dmesg 环形缓冲几秒就被冲掉），
+// 所以把关键事件追加到 registry 字符串里，重启后任意时刻都能用 ioreg 读取。
+// 我们的 IOService 实例（IOResources 下的 DisplayHelper）是稳定的日志落点，
+// 不依赖能否找到目标显示器；找到显示器时同时挂到它的父节点便于就地查看。
+void diagPublish(const char *text) {
+    if (!diagService) {
+        OSDictionary *matching = IOService::serviceMatching("DisplayHelper");
+        if (matching) {
+            OSIterator *iterator = IOService::getMatchingServices(matching);
+            matching->release();
+            if (iterator) {
+                if (auto *object = iterator->getNextObject()) {
+                    auto *service = OSDynamicCast(IOService, object);
+                    if (service) { diagService = service; diagService->retain(); }
+                }
+                iterator->release();
+            }
+        }
     }
-    if (audioMuteControl && hardwareValueChanged) {
-        OSNumber *number = OSNumber::withNumber(static_cast<unsigned long long>(args->mute ? 1 : 0), 32);
-        if (number) { hardwareValueChanged(audioMuteControl, number); number->release(); }
-    }
-    return kIOReturnSuccess;
+    if (!diagService) return;
+    OSString *log = OSString::withCString(text);
+    if (log) { diagService->setProperty("DisplayHelperDiagLog", log); log->release(); }
 }
 
-void audioApplyHardwareState(unsigned volume, bool mute) {
-    if (volume > 100) volume = 100;
-    IOLockLock(stateLock);
-    bool same = cacheValid && cachedVolume == volume && cachedMute == mute;
-    if (!same) { cachedVolume = volume; cachedMute = mute; cacheValid = true; }
-    IOLockUnlock(stateLock);
-    if (same || !audioControlsReady || !audioEngineService || audioEngineService->isInactive()) return;
-    IOWorkLoop *workLoop = audioEngineService ? audioEngineService->getWorkLoop() : nullptr;
-    if (workLoop) {
-        AudioSyncArgs args = {volume, mute};
-        workLoop->runAction(audioWorkloopSync, audioEngineService, &args, nullptr, nullptr, nullptr);
+void diagAppend(IOService *display, const char *text) {
+    if (!trace || !text) return;
+    for (const char *p = text; *p && diagLogLen + 1 < sizeof(diagLog); ++p) diagLog[diagLogLen++] = *p;
+    diagLog[diagLogLen] = 0;
+    diagPublish(diagLog);
+    if (!display) return;
+    OSString *log = OSString::withCString(diagLog);
+    if (!log) return;
+    IORegistryEntry *parent = display->copyParentEntry(gIOServicePlane);
+    if (parent) { parent->setProperty("DisplayHelperDiagLog", log); parent->release(); }
+    else display->setProperty("DisplayHelperDiagLog", log);
+    log->release();
+}
+
+// 把最近一次 DDC 读的失败阶段与 IOReturn 写进 registry，便于用 ioreg 定位
+// （本机 IOLog 读不到）。只挂在父节点上，不影响 display 自身更新流程。
+void publishPrimeDiag(IOService *display) {
+    if (!trace || !display) return;
+    IORegistryEntry *parent = display->copyParentEntry(gIOServicePlane);
+    IORegistryEntry *target = parent ? parent : display;
+    OSNumber *stage = OSNumber::withNumber(ddcStage, 32);
+    if (stage) { target->setProperty("DisplayHelperDdcStage", stage); stage->release(); }
+    OSNumber *status = OSNumber::withNumber(static_cast<unsigned>(ddcStatus), 32);
+    if (status) { target->setProperty("DisplayHelperDdcStatus", status); status->release(); }
+    OSNumber *bytes = OSNumber::withNumber(ddcReplyBytes, 32);
+    if (bytes) { target->setProperty("DisplayHelperDdcReplyBytes", bytes); bytes->release(); }
+    OSNumber *attempts = OSNumber::withNumber(primeAttempts, 32);
+    if (attempts) { target->setProperty("DisplayHelperPrimeAttempts", attempts); attempts->release(); }
+    if (parent) parent->release();
+}
+
+void primeBrightnessWorker(thread_call_param_t, thread_call_param_t) {
+    const bool forced = primeForce;
+    primeForce = false;
+    {
+        char line[64];
+        snprintf(line, sizeof(line), "P valid=%d forced=%d; ", brightnessValueValid ? 1 : 0, forced ? 1 : 0);
+        IOService *probe = findTargetDisplay();
+        diagAppend(probe, line);
+        if (probe) probe->release();
     }
+    if (hardwareReadOk && !forced) return;
+    uint16_t current = 0, maximum = 0;
+    const bool readOk = ddcRead(0x10, current, maximum) && maximum;
+    IOService *display = findTargetDisplay();
+    if (display) {
+        char line[96];
+        snprintf(line, sizeof(line), "R ok=%d stage=%u st=0x%x rb=%u cur=%u max=%u; ",
+                 readOk ? 1 : 0, ddcStage, static_cast<unsigned>(ddcStatus), ddcReplyBytes,
+                 static_cast<unsigned>(current), static_cast<unsigned>(maximum));
+        diagAppend(display, line);
+    }
+    if (readOk) {
+        brightnessMax = maximum;
+        hardwareReadOk = true;
+        brightnessValueValid = true;
+        if (display) {
+            publishBrightness(display, dhddc::percent(current, maximum));
+            publishPrimeDiag(display);
+            display->release();
+        }
+        return;
+    }
+    if (display) publishPrimeDiag(display);
+    // 接口/doUpdate 事件是主触发源；只有它们都没来时，才走这里的兜底重试
+    // （最多 6 次 × 5s）。放弃后保留兜底值，用户第一次调节会用真实写入覆盖。
+    if (!hardwareReadOk && ++primeAttempts < 6 && primeCall) {
+        if (display) display->release();
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(primeCall, deadline);
+        return;
+    }
+    if (!hardwareReadOk && display) diagAppend(display, "G giveup; ");
+    if (display) {
+        publishBrightness(display, brightnessValueValid ? lastBrightness : 50);
+        display->release();
+    }
+    if (trace) IOLog("DisplayHelper: brightness prime failed; keeping cached value\n");
+}
+
+void primeAudioState() {
+    if (!audioEnabled) return;
+    uint16_t volume = 0, volumeMax = 0, mute = 0, muteMax = 0;
+    if (!ddcRead(0x62, volume, volumeMax) || !volumeMax) return;
+    audioMax = volumeMax;
+    bool muted = false;
+    if (ddcRead(0x8D, mute, muteMax) && muteMax) muted = mute != 0;
+    audioCacheWrite(dhddc::percent(volume, volumeMax), muted);
 }
 
 void audioWriteWorker(thread_call_param_t, thread_call_param_t) {
@@ -625,7 +786,7 @@ void audioWriteWorker(thread_call_param_t, thread_call_param_t) {
     IOLockUnlock(stateLock);
     bool wrote = false;
     if (volumeValid) {
-        wrote = ddcWrite(0x62, static_cast<uint16_t>(volume));
+        wrote = ddcWrite(0x62, static_cast<uint16_t>(dhddc::rawFromPercent(volume, audioMax)));
         if (wrote) {
             const bool muted = volume == 0;
             ddcWrite(0x8D, muted ? 1 : 0);
@@ -645,46 +806,6 @@ void audioWriteWorker(thread_call_param_t, thread_call_param_t) {
 bool installAudioControls(IOService *service);
 void scanAudioEngines();
 
-void audioPollWorker(thread_call_param_t, thread_call_param_t) {
-    IOLockLock(stateLock);
-    const bool skipBrightness = pendingBrightnessValid || brightnessBusy;
-    const bool skipAudio = audioPendingVolumeValid || audioPendingMuteValid;
-    IOLockUnlock(stateLock);
-
-    uint16_t current = 0, maximum = 0;
-    bool haveBrightness = !skipBrightness && ddcRead(0x10, current, maximum) && maximum;
-    if (haveBrightness) {
-        const unsigned percent = dhddc::percent(current, maximum);
-        IOService *display = nullptr;
-        IOLockLock(stateLock);
-        display = gDisplay;
-        if (display) display->retain();
-        IOLockUnlock(stateLock);
-        if (display) {
-            if (currentBrightness(display) != percent)
-                updateBrightnessValue(display, percent);
-            display->release();
-        }
-    }
-    if (audioEnabled) scanAudioEngines();
-    if (audioEnabled && !skipAudio) {
-        uint16_t volume = 0, volumeMax = 0, mute = 0, muteMax = 0;
-        if (ddcRead(0x62, volume, volumeMax) && volumeMax) {
-            const unsigned percent = dhddc::percent(volume, volumeMax);
-            unsigned cached = 0;
-            bool muted = false, known = false;
-            audioCacheRead(cached, muted, known);
-            if (ddcRead(0x8D, mute, muteMax) && muteMax) muted = mute != 0;
-            audioApplyHardwareState(percent, muted);
-        }
-    }
-    if (pollCall) {
-        uint64_t deadline = 0;
-        clock_interval_to_deadline(pollMs, kMillisecondScale, &deadline);
-        thread_call_enter_delayed(pollCall, deadline);
-    }
-}
-
 bool audioTargetEngine(IOService *service) {
     if (!service) return false;
     auto *description = OSDynamicCast(OSString, service->getProperty("IOAudioEngineDescription"));
@@ -693,13 +814,48 @@ bool audioTargetEngine(IOService *service) {
     return true;
 }
 
+// 把硬件侧读到的音量/静音推回系统，让 coreaudiod 记住的是显示器实际状态，
+// 而不是它上次会话的旧值。必须在音频引擎的 workloop 上执行。
+struct AudioSyncArgs { unsigned volume; bool mute; };
+
+IOReturn audioWorkloopSync(OSObject *, void *arg0, void *, void *, void *) {
+    auto *args = static_cast<AudioSyncArgs *>(arg0);
+    if (!args || !hardwareValueChanged) return kIOReturnBadArgument;
+    if (audioVolumeControl) {
+        OSNumber *number = OSNumber::withNumber(static_cast<unsigned long long>(args->volume), 32);
+        if (number) { hardwareValueChanged(audioVolumeControl, number); number->release(); }
+    }
+    if (audioMuteControl) {
+        OSNumber *number = OSNumber::withNumber(static_cast<unsigned long long>(args->mute ? 1 : 0), 32);
+        if (number) { hardwareValueChanged(audioMuteControl, number); number->release(); }
+    }
+    return kIOReturnSuccess;
+}
+
+void audioPushToSystem(unsigned volume, bool mute) {
+    if (!hardwareValueChanged || !audioControlsReady) return;
+    if (!audioEngineService || audioEngineService->isInactive()) return;
+    IOWorkLoop *workLoop = audioEngineService->getWorkLoop();
+    if (!workLoop) return;
+    AudioSyncArgs args = {volume, mute};
+    workLoop->runAction(audioWorkloopSync, audioEngineService, &args, nullptr, nullptr, nullptr);
+}
+
+// 日志在部分系统上读不到，把安装结果写到 registry 便于用 ioreg 诊断。
+void setAudioDiag(IOService *service, const char *text) {
+    if (!service) return;
+    OSString *reason = OSString::withCString(text);
+    if (reason) { service->setProperty("DisplayHelperAudioDiag", reason); reason->release(); }
+}
+
 bool installAudioControls(IOService *service) {
     if (!audioEnabled || !service) return false;
     if (!hasClass(service, "AppleGFXHDAEngineOutputDP")) return false;
     if (service->getProperty(kAudioOwner)) return true;
     if (!audioTargetEngine(service)) return false;
     if (!createVolumeControl || !createMuteControl || !addDefaultAudioControl ||
-        !removeDefaultAudioControl || !setValueChangeHandler || !hardwareValueChanged) {
+        !removeDefaultAudioControl || !setValueChangeHandler) {
+        setAudioDiag(service, "symbols-missing");
         IOLog("DisplayHelper: IOAudio symbols unavailable\n");
         return false;
     }
@@ -710,7 +866,7 @@ bool installAudioControls(IOService *service) {
     auto *level = static_cast<IOAudioControl *>(createVolumeControl(static_cast<SInt32>(volume), 0, 100,
                                                                    -60 * 65536, 0, kIOAudioControlChannelIDAll,
                                                                    "All Channels", 0, kIOAudioControlUsageOutput));
-    if (!level) return false;
+    if (!level) { setAudioDiag(service, "create-volume-failed"); return false; }
     setValueChangeHandler(level, [](OSObject *, IOAudioControl *, SInt32, SInt32 value) -> IOReturn {
         unsigned cached = 0; bool muted = false, known = false;
         audioCacheRead(cached, muted, known);
@@ -724,7 +880,7 @@ bool installAudioControls(IOService *service) {
     }, service);
     auto *toggle = static_cast<IOAudioControl *>(createMuteControl(mute, kIOAudioControlChannelIDAll, "All Channels", 0,
                                                                   kIOAudioControlUsageOutput));
-    if (!toggle) { level->release(); return false; }
+    if (!toggle) { setAudioDiag(service, "create-mute-failed"); level->release(); return false; }
     setValueChangeHandler(toggle, [](OSObject *, IOAudioControl *, SInt32, SInt32 value) -> IOReturn {
         bool muted = false; unsigned cached = 0; bool known = false;
         audioCacheRead(cached, muted, known);
@@ -744,6 +900,7 @@ bool installAudioControls(IOService *service) {
         if (lr == kIOReturnSuccess) removeDefaultAudioControl(service, level);
         if (mr == kIOReturnSuccess) removeDefaultAudioControl(service, toggle);
         level->release(); toggle->release();
+        setAudioDiag(service, "publish-failed");
         IOLog("DisplayHelper: audio control publish failed 0x%x/0x%x\n", static_cast<unsigned>(lr), static_cast<unsigned>(mr));
         return false;
     }
@@ -754,6 +911,13 @@ bool installAudioControls(IOService *service) {
     audioEngineService = service;
     audioEngineService->retain();
     service->setProperty(kAudioOwner, kOSBooleanTrue);
+    setAudioDiag(service, "ok");
+    {
+        char line[64];
+        snprintf(line, sizeof(line), "A vol=%u mute=%d; ", volume, mute ? 1 : 0);
+        diagAppend(service, line);
+    }
+    audioPushToSystem(volume, mute);
     IOLog("DisplayHelper: audio controls ready\n");
     return true;
 }
@@ -787,6 +951,76 @@ void scanAudioEngines() {
     iterator->release();
 }
 
+// 引擎完成匹配后由 IOKit 回调这里。子类覆盖了 start，patch 基类 start 不可靠，
+// 所以安装以这条通知为主路径；失败（符号未就绪等）交给有界的补扫。
+// 真正的"就绪"事件：DDC 读失败阶段 stage=2 就是因为 IOFramebufferI2CInterface
+// 还没被创建。接口一出现就补读一次，而不是靠定时轮询。
+bool ddcInterfaceMatched(void *, void *, IOService *service, IONotifier *) {
+    if (hardwareReadOk || !primeCall || !service) return true;
+    if (!hasClass(service, "IOFramebufferI2CInterface")) return true;
+    if (!readRateAllowed(1000000000ULL)) return true;
+    primeAttempts = 0;
+    thread_call_enter(primeCall);
+    IOLog("DisplayHelper: I2C interface appeared, retrying brightness read\n");
+    return true;
+}
+
+bool audioEngineMatched(void *, void *, IOService *service, IONotifier *) {
+    if (!audioEnabled || !service) return true;
+    if (!hasClass(service, "AppleGFXHDAEngineOutputDP")) return true;
+    if (service->getProperty(kAudioOwner)) return true;
+    // 引擎匹配 = 显示器的音频路径已经就绪（等价于"显示器上电完成"）。
+    // 交给 worker：先补读一次真实音量/静音，再注入 control，避免把 DDC 读
+    // 放在 IOKit 的通知线程上。
+    if (audioScanCall) {
+        audioScanAttempts = 0;
+        thread_call_enter(audioScanCall);
+        return true;
+    }
+    installAudioControls(service);
+    return true;
+}
+
+bool audioTargetPresent() {
+    OSDictionary *matching = IOService::serviceMatching("AppleGFXHDAEngineOutputDP");
+    if (!matching) return false;
+    OSIterator *iterator = IOService::getMatchingServices(matching);
+    matching->release();
+    if (!iterator) return false;
+    bool found = false;
+    while (auto *object = iterator->getNextObject()) {
+        auto *service = OSDynamicCast(IOService, object);
+        if (service && hasClass(service, "AppleGFXHDAEngineOutputDP") && audioTargetEngine(service)) {
+            found = true;
+            break;
+        }
+    }
+    iterator->release();
+    return found;
+}
+
+void audioScanWorker(thread_call_param_t, thread_call_param_t) {
+    if (!audioEnabled) return;
+    if (audioControlsReady) return;
+    // 只有在目标引擎已经出现时才读 DDC：没有引擎时读出来的值也无处可用，
+    // 白白多一次 47ms 的开机事务。
+    if (audioTargetPresent()) {
+        unsigned knownVolume = 0;
+        bool knownMuted = false, known = false;
+        audioCacheRead(knownVolume, knownMuted, known);
+        if (!known) primeAudioState();
+        scanAudioEngines();
+    }
+    if (audioControlsReady) return;
+    // 有界补扫：只做 registry 扫描与 control 注入，不读 DDC；最多 10 次、间隔 3s，
+    // 覆盖开机阶段引擎启动较慢的情况；此后的热插拔由 matched 通知负责。
+    if (++audioScanAttempts < 10 && audioScanCall) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(audioScanCall, deadline);
+    }
+}
+
 bool audioStartHook(void *self, IOService *provider) {
     bool ok = origEngineStart ? origEngineStart(self, provider) : false;
     if (ok) installAudioControls(static_cast<IOService *>(self));
@@ -807,8 +1041,11 @@ void ioAudioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t 
         "__ZN14IOAudioControl21setValueChangeHandlerEPFiP8OSObjectPS_iiES1_", address, size));
     hardwareValueChanged = reinterpret_cast<HardwareChangedFn>(patcher.solveSymbol(id,
         "__ZN14IOAudioControl20hardwareValueChangedEP8OSObject", address, size));
+    // 用于把硬件读到的电压值推回系统，避免 coreaudiod 的旧记忆覆盖显示器状态。
+    hardwareValueChanged = reinterpret_cast<HardwareChangedFn>(patcher.solveSymbol(id,
+        "__ZN14IOAudioControl20hardwareValueChangedEP8OSObject", address, size));
     if (!createVolumeControl || !createMuteControl || !addDefaultAudioControl ||
-        !removeDefaultAudioControl || !setValueChangeHandler || !hardwareValueChanged) {
+        !removeDefaultAudioControl || !setValueChangeHandler) {
         audioSymbolsReady = false;
         IOLog("DisplayHelper: IOAudio symbol resolution failed\n");
         patcher.clearError();
@@ -816,6 +1053,9 @@ void ioAudioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t 
     }
     audioSymbolsReady = true;
     IOLog("DisplayHelper: IOAudio symbols ready\n");
+    // 若 IOAudioFamily 晚于 AppleGFXHDA 加载，已有引擎不会被 start hook 覆盖，
+    // 这里补扫一次（只做 registry 扫描与 control 注入，不读 DDC）。
+    scanAudioEngines();
 }
 
 void audioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t address, size_t size) {
@@ -828,16 +1068,20 @@ void audioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t ad
         return;
     }
     origEngineStart = reinterpret_cast<EngineStartFn>(original);
+    // 缓存显示器真实音量/静音，再补一次扫描：如果引擎在本 hook 安装前就已经
+    // start 过，靠这次补上 control。之后新起的引擎由 audioStartHook 处理。
+    primeAudioState();
+    scanAudioEngines();
     IOLog("DisplayHelper: AppleGFXHDA hook ready\n");
 }
 
 void releaseInitResources() {
     if (stateLock) { IOLockFree(stateLock); stateLock = nullptr; }
     if (ddcLock) { IOLockFree(ddcLock); ddcLock = nullptr; }
-    if (refreshCall) { thread_call_free(refreshCall); refreshCall = nullptr; }
     if (writeCall) { thread_call_free(writeCall); writeCall = nullptr; }
     if (audioWriteCall) { thread_call_free(audioWriteCall); audioWriteCall = nullptr; }
-    if (pollCall) { thread_call_free(pollCall); pollCall = nullptr; }
+    if (primeCall) { thread_call_free(primeCall); primeCall = nullptr; }
+    if (audioScanCall) { thread_call_free(audioScanCall); audioScanCall = nullptr; }
 }
 
 void begin() {
@@ -854,20 +1098,26 @@ void begin() {
     targetAll = checkKernelArgument("-dhtargetall");
     audioEnabled = dhpolicy::audioEnabled(active, checkKernelArgument("-dhaudio"),
                                           checkKernelArgument("-dhnoaudio"));
-    pollEnabled = !checkKernelArgument("-dhnopoll");
-    uint64_t interval = 0;
-    if (lilu_get_boot_args("dhpollms", &interval, sizeof(interval)) && interval >= 3000 && interval <= 10000)
-        pollMs = static_cast<unsigned>(interval);
     stateLock = IOLockAlloc();
     ddcLock = IOLockAlloc();
-    refreshCall = thread_call_allocate_with_priority(refreshWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
     writeCall = thread_call_allocate_with_priority(brightnessWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
     audioWriteCall = thread_call_allocate_with_priority(audioWriteWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
-    pollCall = thread_call_allocate_with_priority(audioPollWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
-    if (!stateLock || !ddcLock || !refreshCall || !writeCall || !audioWriteCall || !pollCall) {
+    primeCall = thread_call_allocate_with_priority(primeBrightnessWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
+    if (!stateLock || !ddcLock || !writeCall || !audioWriteCall || !primeCall) {
         releaseInitResources();
         IOLog("DisplayHelper: allocation failed; staying passive\n");
         return;
+    }
+    // 接口"注册"和"匹配完成"各监听一次：前者早、后者晚，任一时刻可用即可。
+    OSDictionary *i2cPublish = IOService::serviceMatching("IOFramebufferI2CInterface");
+    if (i2cPublish) {
+        IOService::addMatchingNotification(gIOPublishNotification, i2cPublish, ddcInterfaceMatched, nullptr);
+        i2cPublish->release();
+    }
+    OSDictionary *i2cMatched = IOService::serviceMatching("IOFramebufferI2CInterface");
+    if (i2cMatched) {
+        IOService::addMatchingNotification(gIOMatchedNotification, i2cMatched, ddcInterfaceMatched, nullptr);
+        i2cMatched->release();
     }
     auto igError = lilu.onKextLoad(&igKext, 1, igLoaded);
     if (igError != LiluAPI::Error::NoError) {
@@ -880,14 +1130,23 @@ void begin() {
     if (audioEnabled) {
         audioError = lilu.onKextLoad(&audioKext, 1, audioLoaded);
         if (audioError == LiluAPI::Error::NoError) lilu.onKextLoad(&ioAudioKext, 1, ioAudioLoaded);
+        audioScanCall = thread_call_allocate_with_priority(audioScanWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
+        // 主路径：引擎匹配完成时由 IOKit 通知我们装 control（含注册前已存在的引擎）。
+        OSDictionary *engineMatching = IOService::serviceMatching("AppleGFXHDAEngineOutputDP");
+        if (engineMatching) {
+            audioNotifier = IOService::addMatchingNotification(gIOMatchedNotification, engineMatching,
+                                                              audioEngineMatched, nullptr);
+            engineMatching->release();
+        }
+        // 兜底：符号或引擎出现较晚时做有限次扫描，只扫 registry，不读 DDC。
+        if (audioScanCall) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(audioScanCall, deadline);
+        }
     }
     IOLog("DisplayHelper: hooks ig=%u audio=%u enabled=1\n",
           static_cast<unsigned>(igError), static_cast<unsigned>(audioError));
-    if (pollEnabled && pollCall) {
-        uint64_t deadline = 0;
-        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-        thread_call_enter_delayed(pollCall, deadline);
-    }
 }
 
 const char *disableArgs[] = {"-dhoff"};
