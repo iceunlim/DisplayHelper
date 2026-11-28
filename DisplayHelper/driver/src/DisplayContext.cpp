@@ -103,6 +103,7 @@ void resetContextState(DisplayContext *ctx, IOService *display, const dhtopo::Ed
     ctx->lastBrightness = 0;
     ctx->brightnessValueValid = false;
     ctx->hardwareReadOk = false;
+    ctx->brightnessOptimistic = false;
     ctx->primeAttempts = 0;
     ctx->primeForce = false;
     ctx->lastAttachReadNs = 0;
@@ -125,6 +126,7 @@ void resetContextState(DisplayContext *ctx, IOService *display, const dhtopo::Ed
     ctx->audioPendingMuteValid = false;
     ctx->audioBusy = false;
     ctx->audioPrimeAttempts = 0;
+    ctx->audioOptimistic = false;
 
     ctx->doUpdateCount = 0;
     ctx->ddcStage = 6;
@@ -246,6 +248,34 @@ void refreshFrameIdentityFromDisplay(DisplayContext *ctx, IOService *display) {
         }
         conn->release();
     }
+}
+
+// Static capability check used only to decide whether the cold-boot EDM marker
+// is meaningful. No DDC I/O: just look for an I2C interface under the framebuffer.
+bool displayFramebufferHasI2C(IOService *display) {
+    if (!display || display->isInactive()) return false;
+    bool found = false;
+    if (IORegistryEntry *conn = display->copyParentEntry(gIOServicePlane)) {
+        if (hasClass(conn, "IODisplayConnect")) {
+            if (IORegistryEntry *fb = conn->copyParentEntry(gIOServicePlane)) {
+                if (auto *fbSvc = OSDynamicCast(IOService, fb)) {
+                    if (OSIterator *it = fbSvc->getChildIterator(gIOServicePlane)) {
+                        while (auto *obj = it->getNextObject()) {
+                            auto *child = OSDynamicCast(IOService, obj);
+                            if (child && !child->isInactive() && hasClass(child, "IOFramebufferI2CInterface")) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        it->release();
+                    }
+                }
+                fb->release();
+            }
+        }
+        conn->release();
+    }
+    return found;
 }
 
 bool lookupCapCache(DisplayContext *ctx, dhcap::Record &out, bool *outExactPort) {

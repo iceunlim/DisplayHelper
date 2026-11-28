@@ -1,4 +1,5 @@
 #include "BrightnessStateMachine.hpp"
+#include "PreRegisterPolicy.hpp"
 #include <cassert>
 #include <cstdio>
 
@@ -62,6 +63,57 @@ int main() {
     auto aWiped = dhstate::onDoUpdate(wiped);
     assert(aWiped.publishBrightness && aWiped.publishValue == 65);
     assert(aWiped.schedulePrime && aWiped.forceRead && aWiped.delayMs == dhstate::kModeSettleDelayMs);
+
+    // 8. Cold-boot pre-register optimistic brightness policy: non-blocking neutral
+    // placeholder before registerService(), with immediate async 0ms DDC prime.
+    assert(dhpolicy::shouldInjectBrightnessOptimistically(true, false, false, false, true) == true);
+    assert(dhpolicy::shouldInjectBrightnessOptimistically(false, false, false, false, true) == false);
+    assert(dhpolicy::shouldInjectBrightnessOptimistically(true, true, false, false, true) == false);
+    assert(dhpolicy::shouldInjectBrightnessOptimistically(true, false, true, false, true) == false);
+    assert(dhpolicy::shouldInjectBrightnessOptimistically(true, false, false, true, true) == false);
+    assert(dhpolicy::shouldInjectBrightnessOptimistically(true, false, false, false, false) == false);
+
+    dhstate::DoUpdateInput coldPre{};
+    coldPre.preRegister = true;
+    coldPre.framebufferHasI2C = true;
+    auto aColdPre = dhstate::onDoUpdate(coldPre);
+    assert(!aColdPre.seedFromCap && aColdPre.publishBrightness && aColdPre.markPreRegister && aColdPre.markOptimistic);
+    assert(aColdPre.publishValue == dhstate::kOptimisticDefaultBrightness);
+    assert(aColdPre.schedulePrime && !aColdPre.forceRead && aColdPre.delayMs == 0);
+
+    // 9. Optimistic audio pre-register policy: only when the EDID advertises
+    // audio, the cache is cold, and no native control exists.
+    assert(dhpolicy::shouldInjectAudioOptimistically(true, false, true, false) == true);
+    assert(dhpolicy::shouldInjectAudioOptimistically(true, false, false, false) == false);
+    assert(dhpolicy::shouldInjectAudioOptimistically(true, true, true, false) == false);
+    assert(dhpolicy::shouldInjectAudioOptimistically(false, false, true, false) == false);
+    assert(dhpolicy::shouldInjectAudioOptimistically(true, false, true, true) == false);
+
+    // 10. CEA-861 EDID audio parsing (regression test: Tag 1 is Audio, Tag 7 is Extended)
+    uint8_t edidHdrNoAudio[256] = {};
+    edidHdrNoAudio[128] = 0x02; // CEA-861 extension
+    edidHdrNoAudio[129] = 0x03; // rev 3
+    edidHdrNoAudio[130] = 10;   // dtd offset
+    edidHdrNoAudio[131] = 0x00; // Basic Audio bit (0x40) = 0
+    edidHdrNoAudio[132] = 0xe3; // Tag 7 (Extended), len 3 (e.g. Colorimetry / HDR)
+    assert(dhpolicy::edidHasCeaAudio(edidHdrNoAudio, sizeof(edidHdrNoAudio)) == false);
+
+    uint8_t edidAudioBlock[256] = {};
+    edidAudioBlock[128] = 0x02;
+    edidAudioBlock[129] = 0x03;
+    edidAudioBlock[130] = 10;
+    edidAudioBlock[131] = 0x00;
+    edidAudioBlock[132] = 0x23; // Tag 1 (Audio Data Block), len 3
+    assert(dhpolicy::edidHasCeaAudio(edidAudioBlock, sizeof(edidAudioBlock)) == true);
+
+    uint8_t edidBasicAudioFlag[256] = {};
+    edidBasicAudioFlag[128] = 0x02;
+    edidBasicAudioFlag[129] = 0x03;
+    edidBasicAudioFlag[130] = 4;    // no data block collection
+    edidBasicAudioFlag[131] = 0x40; // Basic Audio flag set
+    assert(dhpolicy::edidHasCeaAudio(edidBasicAudioFlag, sizeof(edidBasicAudioFlag)) == true);
+
+    assert(dhpolicy::edidHasCeaAudio(edidAudioBlock, 128) == false);
 
     puts("PASS: DisplayHelper brightness lifecycle & debounce state machine");
 }

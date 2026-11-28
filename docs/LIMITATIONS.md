@@ -4,7 +4,9 @@
 
 v0.4.0 起通过 `CapabilityCache` 与 `registerService()` 前置注入，**已在本次开机内识别过的显示器**在物理 DP 插拔或 OSD 切换输入源再切回后，可自动恢复原生亮度条、音量条与键盘音量键，无需重启任何用户态进程（已在 RX 6900 XT + RV300 Pro Max 实测通过）。
 
-仅在**本次开机从未接入过的全新显示器于运行期首次热插拔**时，因尚未建立能力缓存需走异步 DDC 探测，若用户态组件（`corebrightnessd`、`coreaudiod`、`ControlCenter`）未能自动刷新，可手动执行一次：
+v0.4.4 起冷启动与**首次热插拔**也会在 `registerService()` 前做无阻塞前置注入（见 `docs/ARCHITECTURE.md`）：亮度与音量均先以中性占位赶在 `DisplayServices` / `CoreAudio` 快照前注册，在异步 prime 读到真实 `0x10` / `0x62` 量程之前不向 DDC 写入；读到后立即同步真实硬件值或落盘用户拖动值；显示器始终不应答 `0x10` / `0x62` 时自动撤销占位。
+
+若仍遇到用户态组件（`corebrightnessd`、`coreaudiod`、`ControlCenter`）没有及时刷新，可手动执行一次：
 
 ```bash
 sudo killall corebrightnessd coreaudiod ControlCenter

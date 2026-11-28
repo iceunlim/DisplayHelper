@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4 — 2026-11-28
+
+- **冷启动与首次热插拔统一无阻塞前置注入**：亮度与音频对称采用「`registerService()` 前无阻塞乐观占位 + 异步 DDC 真实核验 + 不支持则撤销」模型，彻底移除 `IODisplay::doUpdate()` 内的阻塞等待，避免与 `fbLock` 竞争及拖慢启动/解锁：
+  - **亮度**：`AppleDisplay::doUpdate()` 处于 pre-register 且所在 framebuffer 存在 `IOFramebufferI2CInterface` 时，零阻塞发布中性占位（`DisplayHelperBrightnessInjectStage = "optimistic-pre-register"`）并立即触发异步 `0x10` 探测；探测完成前仅记录用户主动拖动、不写 DDC，读到真实量程与亮度后再同步/落盘；多次探测不支持 `0x10` 则撤销占位（`optimistic-dropped`）。
+  - **音量**：`IOAudioEngine::registerService` 前置挂载；缓存未就绪时按 EDID CEA-861 音频能力（Basic Audio 标志位或 Tag `1` Audio Data Block）挂载中性控件（`DisplayHelperAudioPreSkip = "optimistic-pre-register"`），`cacheValid=false` 期间不写 DDC，`audioPrimeWorker` 读到真实 `0x62` 量程与 `0x8D` 静音语义后再落盘，`0x62` 不支持则撤销控件并清理标记。
+- **前置策略与 EDID 单测**：`PreRegisterPolicy.hpp` 统一承载亮度/音频前置准入策略与 CEA-861 音频解析纯函数，并在 `state-test` 中全覆盖。
+- **新增诊断属性**：`DisplayHelperAudioPreSkip`、`DisplayHelperBrightnessInjectStage`（`pre-register` / `optimistic-pre-register` / `optimistic-dropped`）。
+
 ## 0.4.1 — 2026-11-28
 
 - **多台全 0 序列号同款屏缓存隔离**：`CapabilityCache` 增加物理端口维度（`audio-selector` / `IOFBDependentIndex`），同款零序列号屏各自保存独立亮度与音量，跨端口仅继承能力元数据而不互相覆盖数值。

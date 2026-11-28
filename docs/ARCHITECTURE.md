@@ -72,6 +72,15 @@ v0.4.0 通过 `CapabilityCache` + 前置注入解决该时序竞态：
 1. **亮度**：显示器重接时，`AppleDisplay::start()` 会在 `registerService()` 之前调用 `doUpdate()`。`updateHook` 命中 `CapabilityCache` 后零 I2C 同步发布 `IODisplayParameters.brightness` 与 `model(EDM)`（标记 `DisplayHelperBrightnessInjectStage = "pre-register"`），并维持 2.5s 去抖待模式/HDR 稳定后异步校准真实 `0x10`。
 2. **音量**：在 `IOAudioFamily` 上 fail-safe 路由 `IOAudioEngine::registerService(IOOptionBits)`，在调用原 `registerService` 通知 `coreaudiod` 之前命中 `TopologyMatcher` + `CapabilityCache`，零 I2C 同步挂载 `IOAudioLevelControl` / `IOAudioToggleControl`（标记 `DisplayHelperAudioInjectStage = "pre-register"`），随后由 `audioPrimeWorker` 异步拆分重读 `0x62`/`0x8D` 并同步硬件状态。
 
+### 冷启动无缓存（v0.4.4）
+
+冷启动时还没有 `CapabilityCache`，但 `AppleDisplay::doUpdate()` / `IOAudioEngine::registerService()` 仍发生在注册通知之前，这是赶在 `corebrightnessd` / `coreaudiod` 快照前的唯一窗口。亮度与音量统一采用**无阻塞乐观前置 + 异步 DDC 核验 + 不支持则撤销**模型：
+
+1. **亮度**：`getState() & kIOServiceRegisteredState == 0` 且 framebuffer 存在 `IOFramebufferI2CInterface` 时，不执行任何 DDC I/O 或 `IOSleep`，直接发布中性占位与 `model(EDM)`（标记 `DisplayHelperBrightnessInjectStage = "optimistic-pre-register"`），并立即触发异步 prime。`hardwareReadOk=false` 期间不向 DDC 写入；prime 读到真实 `0x10` 后同步真实亮度（或落盘用户已拖动的目标值）；多次探测仍不支持 `0x10` 则撤销占位（`optimistic-dropped`）。HDR 开/关仍由 2.5s 去抖统一处理。
+2. **音量**：`IOAudioEngine::registerService` 时缓存未就绪，则按 EDID CEA-861 音频能力（Basic Audio 标志位或 Tag `1` Audio Data Block）挂载中性控件（`DisplayHelperAudioPreSkip = "optimistic-pre-register"`）。`cacheValid=false` 期间只记录用户拖动值、不写 DDC；`audioPrimeWorker` 读到真实 `0x62` 量程与 `0x8D` 静音语义后再落盘，`0x62` 不支持则撤销控件并清理 `DisplayHelperAudioControls` 标记。
+
+这样冷启动和运行期首次热插拔都不再依赖 `killall corebrightnessd coreaudiod`，且绝不阻塞 `IOFramebuffer` 匹配链。
+
 ## 并发与生命周期模型
 
 - 严格锁序：`managerLock` → `ctx->stateLock`；绝不在持有短锁时获取 `ddcLock`、调用 `IOSleep`、执行 I2C I/O 或 `IOWorkLoop::runAction`。

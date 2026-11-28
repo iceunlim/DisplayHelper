@@ -14,7 +14,7 @@ DisplayHelper 是一个面向 Hackintosh（x86_64 + OpenCore + Lilu）的纯内�
 
 ## 兼容性与验证状态
 
-当前版本：**0.4.1**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
+当前版本：**0.4.4**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
 
 - **已真机单屏验证**：macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max**（DP，两阶段拆读稳态 3.2–3.5ms，第一层 `selector` 匹配，开机 SDR→HDR 自动同步，**DP 热插拔与 OSD 输入源切换免 `killall` 自动恢复**）。
 - **待实测项**：

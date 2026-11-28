@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "PreRegisterPolicy.hpp"
 
 // Pure C++ brightness lifecycle & timing state machine (no kernel dependencies)
 // so regressions like CoreBrightness login echoes or hotplug pre-register timer
@@ -9,8 +10,11 @@ namespace dhstate {
 constexpr uint64_t kModeSettleDelayMs = 2500;
 constexpr uint64_t kModeCooldownNs = 5000000000ULL;
 constexpr uint64_t kUserWriteGuardNs = 2000000000ULL;
+constexpr unsigned kOptimisticDefaultBrightness = 50;
 
 struct DoUpdateInput {
+    bool preRegister = false;
+    bool framebufferHasI2C = false;
     bool hardwareReadOk = false;
     bool hasOwnedBrightness = false;
     bool capSupportsBrightness = false;
@@ -25,6 +29,7 @@ struct DoUpdateAction {
     bool seedFromCap = false;
     bool publishBrightness = false;
     bool markPreRegister = false;
+    bool markOptimistic = false;
     unsigned publishValue = 50;
     bool schedulePrime = false;
     bool forceRead = false;
@@ -66,6 +71,21 @@ inline DoUpdateAction onDoUpdate(const DoUpdateInput &in) {
             act.schedulePrime = true;
             act.forceRead = true;
             act.delayMs = kModeSettleDelayMs;
+            return act;
+        }
+        if (dhpolicy::shouldInjectBrightnessOptimistically(
+                in.preRegister, in.hardwareReadOk, in.hasOwnedBrightness,
+                in.capSupportsBrightness, in.framebufferHasI2C)) {
+            // Cold boot / first hotplug pre-register path: non-blocking neutral
+            // placeholder so DisplayServices snapshots brightness capability before
+            // registerService(). DDC writes stay gated until async prime succeeds.
+            act.publishBrightness = true;
+            act.markPreRegister = true;
+            act.markOptimistic = true;
+            act.publishValue = kOptimisticDefaultBrightness;
+            act.schedulePrime = true;
+            act.forceRead = false;
+            act.delayMs = 0;
             return act;
         }
         if (in.initialRateAllowed) {

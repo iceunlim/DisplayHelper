@@ -1,4 +1,5 @@
 #include "DriverState.hpp"
+#include "PreRegisterPolicy.hpp"
 
 namespace dhdrv {
 
@@ -106,7 +107,9 @@ void queueAudioVolume(DisplayContext *ctx, unsigned value) {
     }
     ctx->audioPendingVolume = value;
     ctx->audioPendingVolumeValid = true;
-    enter = !ctx->audioBusy;
+    // Do not touch DDC before the prime has read the real max/mute mode; the
+    // prime worker schedules this pending write once cacheValid becomes true.
+    enter = !ctx->audioBusy && ctx->cacheValid;
     IOLockUnlock(ctx->stateLock);
     if (enter) scheduleContextCall(ctx, ctx->audioWriteCall);
 }
@@ -121,7 +124,7 @@ void queueAudioMute(DisplayContext *ctx, bool muted) {
     }
     ctx->audioPendingMute = muted;
     ctx->audioPendingMuteValid = true;
-    enter = !ctx->audioBusy;
+    enter = !ctx->audioBusy && ctx->cacheValid;
     IOLockUnlock(ctx->stateLock);
     if (enter) scheduleContextCall(ctx, ctx->audioWriteCall);
 }
@@ -182,6 +185,14 @@ void setAudioDiag(IOService *service, const char *text) {
     }
 }
 
+void setPreRegisterDiag(IOService *service, const char *text) {
+    if (!service || !text) return;
+    if (OSString *s = OSString::withCString(text)) {
+        service->setProperty("DisplayHelperAudioPreSkip", s);
+        s->release();
+    }
+}
+
 bool hasForeignAudioControl(IOService *service) {
     if (!service) return false;
     OSIterator *iterator = service->getChildIterator(gIOServicePlane);
@@ -196,6 +207,23 @@ bool hasForeignAudioControl(IOService *service) {
     }
     iterator->release();
     return found;
+}
+
+// EDID CEA-861 audio check (Basic Audio flag or Audio Data Block tag 1).
+// This is a per-display hardware fact, not a model whitelist: it only decides
+// whether optimistic pre-register audio is meaningful before VCP 0x62 is probed.
+bool edidAdvertisesAudio(IOService *display) {
+    if (!display || display->isInactive()) return false;
+    OSObject *property = display->copyProperty("IODisplayEDID");
+    OSData *data = OSDynamicCast(OSData, property);
+    bool has = false;
+    if (data) {
+        has = dhpolicy::edidHasCeaAudio(
+            static_cast<const uint8_t *>(data->getBytesNoCopy()),
+            data->getLength());
+    }
+    if (property) property->release();
+    return has;
 }
 
 dhtopo::AudioEngineIdentity readAudioEngineIdentity(IOService *engine) {
@@ -296,6 +324,7 @@ bool installAudioControls(DisplayContext *ctx, IOService *display, uint32_t gen,
         }
     }
     if (!isLeaseCurrent(ctx, gen)) return false;
+    bool optimistic = false;
     if (!valid) {
         if (!preRegister) {
             setAudioDiag(service, "no-ddc-volume");
@@ -304,7 +333,17 @@ bool installAudioControls(DisplayContext *ctx, IOService *display, uint32_t gen,
             IOLockUnlock(ctx->stateLock);
             return giveUp;
         }
-        return false;
+        // RegisterService happens before the display audio engine is published, and
+        // CoreAudio enumerates controls only once at that point. Attach neutral
+        // controls now, but never write DDC before audioPrimeWorker has read the
+        // real 0x62 range; drop them if 0x62 turns out unsupported.
+        if (!edidAdvertisesAudio(display)) {
+            setAudioDiag(service, "no-edid-audio");
+            return false;
+        }
+        volume = 50;
+        mute = false;
+        optimistic = true;
     }
 
     auto *level = static_cast<IOAudioControl *>(createVolumeControl(static_cast<SInt32>(volume), 0, 100,
@@ -354,6 +393,7 @@ bool installAudioControls(DisplayContext *ctx, IOService *display, uint32_t gen,
     ctx->audioEngine = service;
     ctx->audioEngine->retain();
     ctx->audioControlsReady = true;
+    ctx->audioOptimistic = optimistic;
     const unsigned muteModeVal = static_cast<unsigned>(ctx->audioMuteMode);
     IOLockUnlock(ctx->stateLock);
 
@@ -395,14 +435,14 @@ void tryPreRegisterAudio(IOService *engine) {
     IOLockLock(gManagerLock);
     const bool ready = gAudioSymbolsReady;
     IOLockUnlock(gManagerLock);
-    if (!ready) return;
+    if (!ready) { setPreRegisterDiag(engine, "symbols-not-ready"); return; }
 
     DisplayContext *snap[kMaxDisplays] = {};
     size_t dispCount = snapshotActiveContexts(snap, kMaxDisplays);
     if (dispCount == 0) {
         discoverExternalDisplays();
         dispCount = snapshotActiveContexts(snap, kMaxDisplays);
-        if (dispCount == 0) return;
+        if (dispCount == 0) { setPreRegisterDiag(engine, "no-display-context"); return; }
     }
 
     IOService *dispObjs[kMaxDisplays] = {};
@@ -443,7 +483,10 @@ void tryPreRegisterAudio(IOService *engine) {
             const size_t idx = static_cast<size_t>(match.displayIndex);
             DisplayContext *targetCtx = leasedCtx[idx];
             dhcap::Record cap;
+            bool audioCapable = false;
+            bool audioUnsupported = false;
             if (lookupCapCache(targetCtx, cap) && cap.supportsAudio) {
+                audioCapable = true;
                 IOLockLock(targetCtx->stateLock);
                 targetCtx->audioMax = cap.audioMax;
                 targetCtx->audioMuteMode = cap.muteMode;
@@ -452,12 +495,37 @@ void tryPreRegisterAudio(IOService *engine) {
                 targetCtx->cacheValid = true;
                 targetCtx->audioPrimeAttempts = 0;
                 IOLockUnlock(targetCtx->stateLock);
+            } else {
+                IOLockLock(targetCtx->stateLock);
+                audioUnsupported = targetCtx->audioUnsupported;
+                audioCapable = targetCtx->cacheValid && !audioUnsupported;
+                targetCtx->audioPrimeAttempts = 0;
+                IOLockUnlock(targetCtx->stateLock);
+            }
 
-                if (installAudioControls(targetCtx, dispObjs[idx], dispGens[idx],
-                                         engine, match.tier, /*preRegister=*/true)) {
-                    scheduleContextCall(targetCtx, targetCtx->audioPrimeCall, dhstate::kModeSettleDelayMs);
+            // Attach the controls before registerService only when the display
+            // actually advertises audio in its EDID. Values stay neutral and DDC
+            // writes are deferred until audioPrimeWorker has read the real 0x62
+            // range; unsupported 0x62 still removes the controls.
+            if (audioUnsupported) {
+                setPreRegisterDiag(engine, "no-ddc-volume");
+            } else {
+                const bool edidAudio = edidAdvertisesAudio(dispObjs[idx]);
+                if (audioCapable ||
+                    dhpolicy::shouldInjectAudioOptimistically(true, audioCapable, edidAudio, false)) {
+                    if (installAudioControls(targetCtx, dispObjs[idx], dispGens[idx],
+                                             engine, match.tier, /*preRegister=*/true)) {
+                        scheduleContextCall(targetCtx, targetCtx->audioPrimeCall, dhstate::kModeSettleDelayMs);
+                        if (!audioCapable) setPreRegisterDiag(engine, "optimistic-pre-register");
+                    } else {
+                        setPreRegisterDiag(engine, "install-failed");
+                    }
+                } else {
+                    setPreRegisterDiag(engine, "no-edid-audio");
                 }
             }
+        } else {
+            setPreRegisterDiag(engine, "topology-no-match");
         }
     }
 
@@ -574,7 +642,11 @@ void resetAudioControls(DisplayContext *ctx) {
     oldMute = ctx->audioMuteControl; ctx->audioMuteControl = nullptr;
     oldEngine = ctx->audioEngine; ctx->audioEngine = nullptr;
     ctx->audioControlsReady = false;
+    ctx->audioOptimistic = false;
     ctx->cacheValid = false;
+    ctx->audioPendingVolumeValid = false;
+    ctx->audioPendingMuteValid = false;
+    ctx->audioBusy = false;
     IOLockUnlock(ctx->stateLock);
 
     if (oldVol) oldVol->release();
@@ -589,21 +661,65 @@ void audioPrimeWorker(thread_call_param_t param0, thread_call_param_t) {
     if (!acquireContextLease(ctx, display, gen)) return;
 
     if (primeAudioState(ctx, display, gen) && isLeaseCurrent(ctx, gen)) {
-        unsigned vol = 50;
-        bool mute = false, valid = false;
-        audioCacheRead(ctx, vol, mute, valid);
-        if (valid) audioPushToSystem(ctx, vol, mute);
+        bool pending = false;
+        IOLockLock(ctx->stateLock);
+        ctx->audioOptimistic = false;
+        pending = ctx->audioPendingVolumeValid || ctx->audioPendingMuteValid;
+        IOLockUnlock(ctx->stateLock);
+        if (pending) {
+            // Preserve the user's drag (the control already shows it) and apply it
+            // now that the real 0x62 range / 0x8D mute mode is known.
+            scheduleContextCall(ctx, ctx->audioWriteCall);
+        } else {
+            unsigned vol = 50;
+            bool mute = false, valid = false;
+            audioCacheRead(ctx, vol, mute, valid);
+            if (valid) audioPushToSystem(ctx, vol, mute);
+        }
         releaseContextLease(ctx, display);
         return;
     }
 
     if (isLeaseCurrent(ctx, gen)) {
         bool retry = false;
+        bool dropOptimistic = false;
         IOLockLock(ctx->stateLock);
-        if (!ctx->audioUnsupported && ++ctx->audioPrimeAttempts < 3) retry = true;
+        if (!ctx->audioUnsupported && ++ctx->audioPrimeAttempts < 3) {
+            retry = true;
+        } else {
+            dropOptimistic = ctx->audioOptimistic;
+        }
         IOLockUnlock(ctx->stateLock);
         if (retry) {
             scheduleContextCall(ctx, ctx->audioPrimeCall, 2000);
+        } else if (dropOptimistic && removeDefaultAudioControl) {
+            IOAudioControl *vol = nullptr;
+            IOAudioControl *mute = nullptr;
+            IOService *eng = nullptr;
+            IOLockLock(ctx->stateLock);
+            if (ctx->audioOptimistic) {
+                vol = ctx->audioVolumeControl;
+                mute = ctx->audioMuteControl;
+                eng = ctx->audioEngine;
+                ctx->audioVolumeControl = nullptr;
+                ctx->audioMuteControl = nullptr;
+                ctx->audioEngine = nullptr;
+                ctx->audioControlsReady = false;
+                ctx->audioOptimistic = false;
+                ctx->audioPendingVolumeValid = false;
+                ctx->audioPendingMuteValid = false;
+                ctx->audioBusy = false;
+            }
+            IOLockUnlock(ctx->stateLock);
+            if (eng) {
+                if (vol) removeDefaultAudioControl(eng, vol);
+                if (mute) removeDefaultAudioControl(eng, mute);
+                eng->removeProperty(kAudioOwner);
+                setAudioDiag(eng, "optimistic-dropped");
+                eng->release();
+            }
+            if (vol) vol->release();
+            if (mute) mute->release();
         }
     }
     releaseContextLease(ctx, display);
@@ -616,6 +732,14 @@ void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
     if (!acquireContextLease(ctx, display, gen)) return;
 
     IOLockLock(ctx->stateLock);
+    if (!ctx->cacheValid) {
+        // Range/mute semantics are not known yet; keep pending values for the
+        // prime worker to apply instead of writing with a guessed max.
+        ctx->audioBusy = false;
+        IOLockUnlock(ctx->stateLock);
+        releaseContextLease(ctx, display);
+        return;
+    }
     ctx->audioBusy = true;
     const unsigned volume = ctx->audioPendingVolume;
     const bool volumeValid = ctx->audioPendingVolumeValid;

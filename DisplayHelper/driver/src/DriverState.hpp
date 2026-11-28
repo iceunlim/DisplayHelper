@@ -79,6 +79,9 @@ struct DisplayContext {
     unsigned lastBrightness = 0;
     bool brightnessValueValid = false;
     bool hardwareReadOk = false;
+    // Brightness was published optimistically at registerService time before
+    // a DDC 0x10 probe confirmed the monitor; gate writes and drop if unsupported.
+    bool brightnessOptimistic = false;
     unsigned primeAttempts = 0;
     bool primeForce = false;
     UInt64 lastAttachReadNs = 0;
@@ -109,6 +112,9 @@ struct DisplayContext {
     IOAudioControl *audioVolumeControl = nullptr;
     IOAudioControl *audioMuteControl = nullptr;
     bool audioControlsReady = false;
+    // Controls were injected at registerService time with neutral defaults before
+    // a DDC 0x62 probe confirmed the monitor; drop them if the probe never succeeds.
+    bool audioOptimistic = false;
 
     // Diagnostics (ddc* protected by stateLock; diagLog protected by diagLock).
     unsigned doUpdateCount = 0;
@@ -155,6 +161,7 @@ void scheduleContextCall(DisplayContext *ctx, thread_call_t call, uint64_t delay
 
 void populateFrameIdentity(DisplayContext *ctx, IOService *frame);
 void refreshFrameIdentityFromDisplay(DisplayContext *ctx, IOService *display);
+bool displayFramebufferHasI2C(IOService *display);
 DisplayContext *findContextByDisplay(IOService *display);
 DisplayContext *findContextByAudioEngine(IOService *engine);
 DisplayContext *findOrCreateContext(IOService *display);

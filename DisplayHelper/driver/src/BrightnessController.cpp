@@ -1,4 +1,5 @@
 #include "DriverState.hpp"
+#include "PreRegisterPolicy.hpp"
 
 namespace dhdrv {
 
@@ -103,6 +104,53 @@ bool publishBrightness(DisplayContext *ctx, IOService *display, unsigned value) 
     return ok;
 }
 
+void markBrightnessStage(IOService *display, const char *stage) {
+    if (!display || !stage) return;
+    if (IORegistryEntry *parent = display->copyParentEntry(gIOServicePlane)) {
+        if (OSString *s = OSString::withCString(stage)) {
+            parent->setProperty("DisplayHelperBrightnessInjectStage", s);
+            s->release();
+        }
+        parent->release();
+    }
+}
+
+void revokeOptimisticBrightness(DisplayContext *ctx, IOService *display) {
+    if (!ctx || !display || display->isInactive()) return;
+    OSObject *property = display->copyProperty("IODisplayParameters");
+    auto *old = OSDynamicCast(OSDictionary, property);
+    auto *existing = old ? OSDynamicCast(OSDictionary, old->getObject(kBrightness)) : nullptr;
+    if (old && ownedRange(existing)) {
+        if (OSDictionary *parameters = OSDictionary::withDictionary(old)) {
+            parameters->removeObject(kBrightness);
+            display->setProperty("IODisplayParameters", parameters);
+            parameters->release();
+        }
+        display->removeProperty(kRangeOwner);
+    }
+    if (property) property->release();
+
+    if (OSObject *capObj = display->copyProperty("IODisplayCapabilityString")) {
+        auto *capData = OSDynamicCast(OSData, capObj);
+        static const char kEdm[] = "model(EDM)";
+        if (capData && capData->getLength() == sizeof(kEdm) - 1 &&
+            memcmp(capData->getBytesNoCopy(), kEdm, sizeof(kEdm) - 1) == 0) {
+            display->removeProperty("IODisplayCapabilityString");
+        }
+        capObj->release();
+    }
+
+    if (ctx->stateLock) {
+        IOLockLock(ctx->stateLock);
+        ctx->brightnessOptimistic = false;
+        ctx->pendingBrightnessValid = false;
+        ctx->brightnessBusy = false;
+        IOLockUnlock(ctx->stateLock);
+    }
+    notifyBrightness(display);
+    markBrightnessStage(display, "optimistic-dropped");
+}
+
 bool updateBrightnessValue(DisplayContext *ctx, IOService *display, unsigned value) {
     if (!ctx || !display) return false;
     if (value > 100) value = 100;
@@ -154,9 +202,17 @@ void queueBrightness(DisplayContext *ctx, unsigned value) {
     if (value > 100) value = 100;
     bool enter = false;
     IOLockLock(ctx->stateLock);
+    const bool ready = ctx->hardwareReadOk || ctx->brightnessValueValid;
+    if (!ready && ctx->brightnessOptimistic && value == dhstate::kOptimisticDefaultBrightness) {
+        // Ignore system echo of the neutral placeholder before async prime finishes.
+        IOLockUnlock(ctx->stateLock);
+        return;
+    }
     ctx->pendingBrightness = value;
     ctx->pendingBrightnessValid = true;
-    enter = !ctx->brightnessBusy;
+    // Do not write DDC before the real 0x10 range is known; primeBrightnessWorker
+    // dispatches this pending user write once hardwareReadOk becomes true.
+    enter = !ctx->brightnessBusy && ready;
     IOLockUnlock(ctx->stateLock);
     if (enter) scheduleContextCall(ctx, ctx->writeCall);
 }
@@ -209,6 +265,13 @@ void brightnessWorker(thread_call_param_t param0, thread_call_param_t) {
     if (!acquireContextLease(ctx, display, gen)) return;
 
     IOLockLock(ctx->stateLock);
+    if (!ctx->hardwareReadOk && !ctx->brightnessValueValid) {
+        // Real 0x10 range is not known yet; keep pending value for primeBrightnessWorker.
+        ctx->brightnessBusy = false;
+        IOLockUnlock(ctx->stateLock);
+        releaseContextLease(ctx, display);
+        return;
+    }
     ctx->brightnessBusy = true;
     const bool haveRequest = ctx->pendingBrightnessValid;
     const unsigned requested = ctx->pendingBrightness;
@@ -327,14 +390,21 @@ void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
 
     if (readOk) {
         const unsigned pct = dhddc::percent(current, maximum);
+        bool hasPendingWrite = false;
         IOLockLock(ctx->stateLock);
         ctx->brightnessMax = maximum;
+        ctx->lastBrightness = pct;
         ctx->hardwareReadOk = true;
         ctx->brightnessValueValid = true;
+        ctx->brightnessOptimistic = false;
         if (forced && alreadyRead) ctx->lastAttachReadNs = nowNs();
+        hasPendingWrite = ctx->pendingBrightnessValid && ctx->pendingBrightness != pct;
+        if (!hasPendingWrite) ctx->pendingBrightnessValid = false;
         IOLockUnlock(ctx->stateLock);
         saveBrightnessCap(ctx, maximum, pct);
-        if (!hasOwnedBrightness(display) || !valValid || prevBrightness != pct) {
+        if (hasPendingWrite) {
+            scheduleContextCall(ctx, ctx->writeCall);
+        } else if (!hasOwnedBrightness(display) || !valValid || prevBrightness != pct) {
             updateBrightnessValue(ctx, display, pct);
         }
         publishPrimeDiag(ctx, display);
@@ -348,6 +418,7 @@ void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
     uint64_t retryDelayMs = 5000;
     unsigned fallbackVal = 50;
     bool hadValue = false;
+    bool wasOptimistic = false;
     IOLockLock(ctx->stateLock);
     if (!ctx->hardwareReadOk && ++ctx->primeAttempts < 6) {
         retry = true;
@@ -358,6 +429,7 @@ void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
         retryDelayMs = 2000;
     }
     hadValue = ctx->brightnessValueValid;
+    wasOptimistic = ctx->brightnessOptimistic;
     fallbackVal = ctx->brightnessValueValid ? ctx->lastBrightness : 50;
     IOLockUnlock(ctx->stateLock);
 
@@ -368,6 +440,8 @@ void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
     }
     if (hadValue) {
         publishBrightness(ctx, display, fallbackVal);
+    } else if (wasOptimistic) {
+        revokeOptimisticBrightness(ctx, display);
     } else if (gTrace) {
         diagAppend(ctx, display, "G giveup; ");
     }
@@ -381,6 +455,8 @@ bool updateHook(IOService *self) {
     if (!ctx) return result;
     if (hasForeignBrightness(self)) return result;
 
+    const bool preRegister = !(self->getState() & kIOServiceRegisteredState);
+
     if (gTrace) {
         IOLockLock(ctx->stateLock);
         const unsigned count = ++ctx->doUpdateCount;
@@ -389,6 +465,7 @@ bool updateHook(IOService *self) {
     }
 
     dhstate::DoUpdateInput in{};
+    in.preRegister = preRegister;
     IOLockLock(ctx->stateLock);
     in.hardwareReadOk = ctx->hardwareReadOk;
     in.fallbackBrightness = ctx->brightnessValueValid ? ctx->lastBrightness : 50;
@@ -401,7 +478,10 @@ bool updateHook(IOService *self) {
         in.capLastBrightness = cap.lastBrightness;
         in.capBrightnessMax = cap.brightnessMax;
     }
-    if (!in.hardwareReadOk && !in.hasOwnedBrightness && !in.capSupportsBrightness) {
+    if (preRegister && !in.hardwareReadOk && !in.hasOwnedBrightness && !in.capSupportsBrightness) {
+        in.framebufferHasI2C = displayFramebufferHasI2C(self);
+    }
+    if (!in.hardwareReadOk && !in.hasOwnedBrightness && !in.capSupportsBrightness && !in.framebufferHasI2C) {
         in.initialRateAllowed = readRateAllowed(ctx, 5000000000ULL);
     }
     if (in.hardwareReadOk) {
@@ -414,17 +494,16 @@ bool updateHook(IOService *self) {
         ctx->brightnessMax = in.capBrightnessMax;
         ctx->lastBrightness = in.capLastBrightness;
         ctx->brightnessValueValid = true;
+        ctx->brightnessOptimistic = false;
+        IOLockUnlock(ctx->stateLock);
+    } else if (act.markOptimistic) {
+        IOLockLock(ctx->stateLock);
+        ctx->brightnessOptimistic = true;
         IOLockUnlock(ctx->stateLock);
     }
     if (act.publishBrightness) {
         if (publishBrightness(ctx, self, act.publishValue) && act.markPreRegister) {
-            if (IORegistryEntry *parent = self->copyParentEntry(gIOServicePlane)) {
-                if (OSString *s = OSString::withCString("pre-register")) {
-                    parent->setProperty("DisplayHelperBrightnessInjectStage", s);
-                    s->release();
-                }
-                parent->release();
-            }
+            markBrightnessStage(self, act.markOptimistic ? "optimistic-pre-register" : "pre-register");
         }
     }
     if (act.schedulePrime) {
