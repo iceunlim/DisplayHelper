@@ -2,29 +2,15 @@
 
 ## 1. 热插拔 / OSD 输入切换
 
-物理 DP 插拔或 OSD 输入切换会重建 `AppleDisplay` / `AppleGFXHDAEngineOutputDP` 对象。
+v0.4.0 起通过 `CapabilityCache` 与 `registerService()` 前置注入，**已在本次开机内识别过的显示器**在物理 DP 插拔或 OSD 切换输入源再切回后，可自动恢复原生亮度条、音量条与键盘音量键，无需重启任何用户态进程（已在 RX 6900 XT + RV300 Pro Max 实测通过）。
 
-kext 可以：
-
-- 重建 DDC endpoint；
-- 重新发布合成 brightness provider；
-- 给新音频引擎补 control。
-
-但以下用户态组件不会自动重新枚举合成对象：
-
-- `corebrightnessd`
-- `coreaudiod`
-- `ControlCenter`
-
-结果可能是亮度条消失、值不更新、音量条消失。恢复方式：
+仅在**本次开机从未接入过的全新显示器于运行期首次热插拔**时，因尚未建立能力缓存需走异步 DDC 探测，若用户态组件（`corebrightnessd`、`coreaudiod`、`ControlCenter`）未能自动刷新，可手动执行一次：
 
 ```bash
 sudo killall corebrightnessd coreaudiod ControlCenter
 ```
 
-等待几秒；如控制中心亮度仍不刷新，在“系统设置 → 显示器”里轻微调一次亮度。
-
-这是 macOS 对第三方合成 provider 的热插拔限制，纯 kext 无法可靠强制用户态 daemon 重新枚举。项目选择不加 App/LaunchDaemon 来规避该限制。
+等待几秒即可；此后再次插拔同一显示器将直接命中前置注入缓存。
 
 ## 2. 自动亮度
 

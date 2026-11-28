@@ -8,14 +8,15 @@ DisplayHelper 是一个面向 Hackintosh（x86_64 + OpenCore + Lilu）的纯内�
 - **原生亮度体验**：控制中心、系统设置亮度滑条、OSD 同步、HDR 开启/关闭自动让位与接管（原生亮度存在时自动跳过，消失时自动接管）。
 - **原生音量与静音**：支持外接显示器 HDA 音频引擎，仅在确认显示器支持 VCP `0x62` 时注入控件（不给无扬声器显示器生成无效滑条）；自动适配 MCCS `0x8D` 静音语义（`1/2`、`0/1` 及不支持 `0x8D` 时的 `0x62=0` 降级）。
 - **多屏架构就绪**：每台显示器独立 `DisplayContext`（静态槽位复用、独立锁与写入合并队列、多 I2C 总线探测限流）；音频采用三层拓扑配对（`audio-selector` → `GlobalUniqueID` EDID 指纹+端口索引 → 单屏兜底），多屏歧义时安全跳过、绝不误绑。
+- **热插拔与信号源切换自动恢复**：借助 `CapabilityCache` 与 `registerService()` 前置注入，已识别显示器在 DP 物理插拔或 OSD 切换输入源后无需 `killall` 即可自动恢复原生亮度条、音量条与键盘音量键。
 - **两阶段拆分 DDC 读**：将 40ms 显示器回复等待移出 `IOFramebuffer::fbLock`，RX 6900 XT + RV300 Pro Max 稳态实测单次持锁 **3.2–3.5ms**（此前单事务约 46–47ms），仅在驱动不支持纯读事务时回退。
 - **安全设计**：Safe Mode（`-x`）与 `-dhoff` 强制 no-op；SIP 保持 enabled；所有初始化失败自动退回 passive，不阻塞启动。
 
 ## 兼容性与验证状态
 
-当前版本：**0.3.1**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
+当前版本：**0.4.0**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
 
-- **已真机单屏验证**：macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max**（DP，两阶段拆读稳态 3.2–3.5ms，冷启动首读偶见 ~13ms，第一层 `selector` 匹配命中）。
+- **已真机单屏验证**：macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max**（DP，两阶段拆读稳态 3.2–3.5ms，第一层 `selector` 匹配，开机 SDR→HDR 自动同步，**DP 热插拔与 OSD 输入源切换免 `killall` 自动恢复**）。
 - **待实测项**：
   - 其他品牌/型号单屏及 HDMI / USB-C 接口；
   - 多屏 / 同款多屏真实硬件环境（当前纯逻辑单元测试覆盖 DDC 编解码、启动策略与拓扑匹配算法，真实多屏硬件待社区补充）；
@@ -49,6 +50,7 @@ cd DisplayHelper/driver
 - `ddc-test`：DDC/CI 编解码、非连续 VCP、`0x8D` 三种静音模式
 - `safety-test`：默认启用与 Safe Mode / 独立关闭策略
 - `topology-test`：单屏、多不同屏、多同款屏（含全 0 序列号）与歧义降级拓扑配对逻辑
+- `capability-test`：跨热插拔 EDID 能力缓存与淘汰策略
 
 ### 3. 安装到 OpenCore
 

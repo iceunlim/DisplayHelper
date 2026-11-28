@@ -1,7 +1,7 @@
 # DisplayHelper 产品需求文档（PRD）
 
-- **文档状态**：Living v1.2
-- **当前版本**：v0.3.1
+- **文档状态**：Living v1.3
+- **当前版本**：v0.4.0
 - **目标平台**：Hackintosh（x86_64 + OpenCore + Lilu，macOS Ventura – Tahoe）
 - **运行形态**：纯内核态 Lilu 插件（`.kext`），不引入用户态 App / LaunchAgent / LaunchDaemon，保持 SIP Enabled
 
@@ -134,7 +134,7 @@ DisplayHelper 是一个面向 Hackintosh 的**通用、纯内核态 macOS 外接
 | **M1** | v0.2.0 | 内核并发加固、两阶段拆读、默认启用与极简 boot-arg、`0x8D` Quirks | **已完成**（RV300 Pro Max 实测通过） |
 | **M2 + M3（核心）** | v0.3.0 / v0.3.1 | Per-Display `DisplayContext` 槽位复用、移除白名单、多 I2C 总线限流探测、`TopologyMatcher`、按 `0x62` 能力门控、`collect-topology.sh` | **已完成**（RV300 Pro Max 实测通过） |
 | **M3（跨机型验证）** | v0.3.x | 补充其他型号显示器与 HDMI 接口的真实 `ioreg` 拓扑与实测（含 `0x8D` 语义、HDR 切换） | **待补测** |
-| **M4** | v0.4.0 | 探索 `registerService()` 前置注入以改善热插拔体验；收集社区多屏/多显卡拓扑并补齐适配 | **计划中** |
+| **M4** | v0.4.0 | `CapabilityCache` + 亮度/音量 `registerService()` 前置注入（DP 热插拔与 OSD 输入切换免 `killall` 自动恢复） | **已完成**（RV300 Pro Max 实测通过） |
 
 ---
 

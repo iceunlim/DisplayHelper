@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "CapabilityCache.hpp"
 #include "DDCProtocol.hpp"
 #include "Safety.hpp"
 #include "TopologyMatcher.hpp"
@@ -38,6 +39,7 @@ using FrameGate = void (*)(IOService *);
 using UpdateFn = bool (*)(IOService *);
 using PropsFn = IOReturn (*)(IOService *, OSObject *);
 using IntSetFn = bool (*)(IOService *, OSDictionary *, const OSSymbol *, UInt32);
+using RegisterServiceFn = void (*)(IOService *, IOOptionBits);
 
 enum class ReadMode : uint8_t {
     None = 0,
@@ -64,6 +66,7 @@ struct DisplayContext {
     thread_call_t writeCall = nullptr;
     thread_call_t primeCall = nullptr;
     thread_call_t audioWriteCall = nullptr;
+    thread_call_t audioPrimeCall = nullptr;
 
     // Endpoints (protected by ddcLock).
     IOService *frame = nullptr;
@@ -102,6 +105,7 @@ struct DisplayContext {
     bool audioPendingMute = false;
     bool audioPendingMuteValid = false;
     bool audioBusy = false;
+    unsigned audioPrimeAttempts = 0;
 
     IOService *audioEngine = nullptr;
     IOAudioControl *audioVolumeControl = nullptr;
@@ -127,6 +131,7 @@ FrameGate fbUnlock = nullptr;
 UpdateFn origUpdate = nullptr;
 PropsFn origProps = nullptr;
 IntSetFn origIntSet = nullptr;
+RegisterServiceFn origAudioRegisterService = nullptr;
 
 bool trace = false;
 bool brightnessEnabled = true;
@@ -134,6 +139,7 @@ bool audioEnabled = true;
 
 IOLock *managerLock = nullptr;
 DisplayContext *contexts[kMaxDisplays] = {};
+dhcap::Cache<16> capCache;
 bool audioSymbolsReady = false;
 unsigned audioScanAttempts = 0;
 
@@ -180,6 +186,7 @@ static const char *const kEngineClasses[] = {
 void brightnessWorker(thread_call_param_t param0, thread_call_param_t);
 void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t);
 void audioWriteWorker(thread_call_param_t param0, thread_call_param_t);
+void audioPrimeWorker(thread_call_param_t param0, thread_call_param_t);
 
 UInt64 nowNs() {
     UInt64 now = 0;
@@ -374,6 +381,7 @@ void resetContextState(DisplayContext *ctx, IOService *display, const dhtopo::Ed
     ctx->audioPendingMute = false;
     ctx->audioPendingMuteValid = false;
     ctx->audioBusy = false;
+    ctx->audioPrimeAttempts = 0;
 
     ctx->doUpdateCount = 0;
     ctx->ddcStage = 6;
@@ -404,11 +412,13 @@ DisplayContext *allocateContextSlot() {
     ctx->writeCall = thread_call_allocate_with_priority(brightnessWorker, ctx, THREAD_CALL_PRIORITY_LOW);
     ctx->primeCall = thread_call_allocate_with_priority(primeBrightnessWorker, ctx, THREAD_CALL_PRIORITY_LOW);
     ctx->audioWriteCall = thread_call_allocate_with_priority(audioWriteWorker, ctx, THREAD_CALL_PRIORITY_LOW);
+    ctx->audioPrimeCall = thread_call_allocate_with_priority(audioPrimeWorker, ctx, THREAD_CALL_PRIORITY_LOW);
     if (!ctx->stateLock || !ctx->ddcLock || !ctx->diagLock ||
-        !ctx->writeCall || !ctx->primeCall || !ctx->audioWriteCall) {
+        !ctx->writeCall || !ctx->primeCall || !ctx->audioWriteCall || !ctx->audioPrimeCall) {
         if (ctx->writeCall) thread_call_free(ctx->writeCall);
         if (ctx->primeCall) thread_call_free(ctx->primeCall);
         if (ctx->audioWriteCall) thread_call_free(ctx->audioWriteCall);
+        if (ctx->audioPrimeCall) thread_call_free(ctx->audioPrimeCall);
         if (ctx->diagLock) IOLockFree(ctx->diagLock);
         if (ctx->stateLock) IOLockFree(ctx->stateLock);
         if (ctx->ddcLock) IOLockFree(ctx->ddcLock);
@@ -416,6 +426,37 @@ DisplayContext *allocateContextSlot() {
         return nullptr;
     }
     return ctx;
+}
+
+bool lookupCapCache(const dhtopo::EdidFingerprint &edid, dhcap::Record &out) {
+    if (!managerLock || !edid.valid) return false;
+    IOLockLock(managerLock);
+    const bool hit = capCache.lookup(edid, out);
+    IOLockUnlock(managerLock);
+    return hit;
+}
+
+void saveBrightnessCap(DisplayContext *ctx, unsigned brightnessMax, unsigned lastBrightness) {
+    if (!ctx || !ctx->stateLock || !managerLock) return;
+    IOLockLock(ctx->stateLock);
+    const dhtopo::EdidFingerprint edid = ctx->identity.edid;
+    IOLockUnlock(ctx->stateLock);
+    if (!edid.valid) return;
+    IOLockLock(managerLock);
+    capCache.saveBrightness(edid, brightnessMax, lastBrightness);
+    IOLockUnlock(managerLock);
+}
+
+void saveAudioCap(DisplayContext *ctx, unsigned audioMax, dhddc::MuteMode mode,
+                  unsigned lastVolume, bool lastMute) {
+    if (!ctx || !ctx->stateLock || !managerLock) return;
+    IOLockLock(ctx->stateLock);
+    const dhtopo::EdidFingerprint edid = ctx->identity.edid;
+    IOLockUnlock(ctx->stateLock);
+    if (!edid.valid) return;
+    IOLockLock(managerLock);
+    capCache.saveAudio(edid, audioMax, mode, lastVolume, lastMute);
+    IOLockUnlock(managerLock);
 }
 
 DisplayContext *findContextByDisplay(IOService *display) {
@@ -526,6 +567,7 @@ DisplayContext *findOrCreateContext(IOService *display) {
         thread_call_free(fresh->writeCall);
         thread_call_free(fresh->primeCall);
         thread_call_free(fresh->audioWriteCall);
+        thread_call_free(fresh->audioPrimeCall);
         IOLockFree(fresh->diagLock);
         IOLockFree(fresh->stateLock);
         IOLockFree(fresh->ddcLock);
@@ -566,6 +608,7 @@ void deactivateContextByDisplay(IOService *display) {
     if (ctx->writeCall) thread_call_cancel(ctx->writeCall);
     if (ctx->primeCall) thread_call_cancel(ctx->primeCall);
     if (ctx->audioWriteCall) thread_call_cancel(ctx->audioWriteCall);
+    if (ctx->audioPrimeCall) thread_call_cancel(ctx->audioPrimeCall);
 
     IOLockLock(ctx->ddcLock);
     if (ctx->iface) { ctx->iface->release(); ctx->iface = nullptr; }
@@ -1115,6 +1158,7 @@ void brightnessWorker(thread_call_param_t param0, thread_call_param_t) {
                 IOLockLock(ctx->stateLock);
                 ctx->lastUserWriteNs = nowNs();
                 IOLockUnlock(ctx->stateLock);
+                saveBrightnessCap(ctx, maxRaw, requested);
                 if (!updateBrightnessValue(ctx, display, requested)) {
                     publishBrightness(ctx, display, requested);
                 }
@@ -1257,8 +1301,9 @@ void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
         ctx->brightnessMax = maximum;
         ctx->hardwareReadOk = true;
         ctx->brightnessValueValid = true;
-        if (forced) ctx->lastAttachReadNs = nowNs();
+        if (forced && alreadyRead) ctx->lastAttachReadNs = nowNs();
         IOLockUnlock(ctx->stateLock);
+        saveBrightnessCap(ctx, maximum, pct);
         // Update OSNumber in-place (falling back to publishBrightness on first attach)
         // so CoreBrightness refreshes live slider values after SDR<->HDR or wake changes.
         if (!hasOwnedBrightness(display) || !valValid || prevBrightness != pct) {
@@ -1320,9 +1365,44 @@ bool updateHook(IOService *self) {
     IOLockLock(ctx->stateLock);
     const bool hwReady = ctx->hardwareReadOk;
     const unsigned fallbackVal = ctx->brightnessValueValid ? ctx->lastBrightness : 50;
+    const dhtopo::EdidFingerprint edid = ctx->identity.edid;
     IOLockUnlock(ctx->stateLock);
 
     if (!hwReady) {
+        // M4 hotplug fast path: if this display's EDID previously proved DDC brightness
+        // support, synchronously publish brightness + model(EDM) inside doUpdate() BEFORE
+        // AppleDisplay::start() calls registerService() so corebrightnessd sees it on first scan.
+        if (hasOwnedBrightness(self)) {
+            // Already pre-registered during this hotplug; keep debouncing 2.5s until
+            // the display finishes switching SDR -> HDR instead of reading immediately at 0ms.
+            IOLockLock(ctx->stateLock);
+            ctx->primeAttempts = 0;
+            ctx->primeForce = true;
+            IOLockUnlock(ctx->stateLock);
+            scheduleContextCall(ctx, ctx->primeCall, 2500);
+            return result;
+        }
+        dhcap::Record cap;
+        if (lookupCapCache(edid, cap) && cap.supportsBrightness) {
+            IOLockLock(ctx->stateLock);
+            ctx->brightnessMax = cap.brightnessMax;
+            ctx->lastBrightness = cap.lastBrightness;
+            ctx->brightnessValueValid = true;
+            ctx->primeAttempts = 0;
+            ctx->primeForce = true;
+            IOLockUnlock(ctx->stateLock);
+            if (publishBrightness(ctx, self, cap.lastBrightness)) {
+                if (IORegistryEntry *parent = self->copyParentEntry(gIOServicePlane)) {
+                    if (OSString *s = OSString::withCString("pre-register")) {
+                        parent->setProperty("DisplayHelperBrightnessInjectStage", s);
+                        s->release();
+                    }
+                    parent->release();
+                }
+            }
+            scheduleContextCall(ctx, ctx->primeCall, 2500);
+            return result;
+        }
         if (readRateAllowed(ctx, 5000000000ULL)) {
             IOLockLock(ctx->stateLock);
             ctx->primeAttempts = 0;
@@ -1469,14 +1549,43 @@ bool primeAudioState(DisplayContext *ctx, IOService *display) {
     const bool muted = mode == dhddc::MuteMode::VolumeFallback
                            ? (volume == 0)
                            : dhddc::decodeMuted(mode, mute);
+    const unsigned volPct = dhddc::percent(volume, volumeMax);
     IOLockLock(ctx->stateLock);
     ctx->audioMax = volumeMax;
     ctx->audioMuteMode = mode;
-    ctx->cachedVolume = dhddc::percent(volume, volumeMax);
+    ctx->cachedVolume = volPct;
     ctx->cachedMute = muted;
     ctx->cacheValid = true;
     IOLockUnlock(ctx->stateLock);
+    saveAudioCap(ctx, volumeMax, mode, volPct, muted);
     return true;
+}
+
+void audioPushToSystem(DisplayContext *ctx, unsigned volume, bool mute);
+
+void audioPrimeWorker(thread_call_param_t param0, thread_call_param_t) {
+    auto *ctx = static_cast<DisplayContext *>(param0);
+    IOService *display = nullptr;
+    uint32_t gen = 0;
+    if (!acquireContextLease(ctx, display, gen)) return;
+
+    if (primeAudioState(ctx, display)) {
+        unsigned vol = 50;
+        bool mute = false, valid = false;
+        audioCacheRead(ctx, vol, mute, valid);
+        if (valid) audioPushToSystem(ctx, vol, mute);
+        releaseContextLease(ctx, display);
+        return;
+    }
+
+    bool retry = false;
+    IOLockLock(ctx->stateLock);
+    if (++ctx->audioPrimeAttempts < 3) retry = true;
+    IOLockUnlock(ctx->stateLock);
+    if (retry) {
+        scheduleContextCall(ctx, ctx->audioPrimeCall, 2000);
+    }
+    releaseContextLease(ctx, display);
 }
 
 void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
@@ -1506,6 +1615,7 @@ void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
         wroteVolume = ddcWrite(ctx, display, 0x62, static_cast<uint16_t>(dhddc::rawFromPercent(volume, maxRaw)));
         if (wroteVolume) {
             audioCacheWrite(ctx, volume, prevMute);
+            saveAudioCap(ctx, maxRaw, mode, volume, prevMute);
         }
     }
 
@@ -1515,11 +1625,13 @@ void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
         if (mode == dhddc::MuteMode::Binary01 || mode == dhddc::MuteMode::Mccs12) {
             if (ddcWrite(ctx, display, 0x8D, dhddc::encodeMuteRaw(mode, mute))) {
                 audioCacheWrite(ctx, baseVolume, mute);
+                saveAudioCap(ctx, maxRaw, mode, baseVolume, mute);
             }
         } else {
             const unsigned targetPercent = mute ? 0 : baseVolume;
             if (ddcWrite(ctx, display, 0x62, static_cast<uint16_t>(dhddc::rawFromPercent(targetPercent, maxRaw)))) {
                 audioCacheWrite(ctx, baseVolume, mute);
+                saveAudioCap(ctx, maxRaw, mode, baseVolume, mute);
             }
         }
     }
@@ -1697,7 +1809,8 @@ dhtopo::AudioEngineIdentity readAudioEngineIdentity(IOService *engine) {
     return id;
 }
 
-bool installAudioControls(DisplayContext *ctx, IOService *display, IOService *service, dhtopo::MatchTier tier) {
+bool installAudioControls(DisplayContext *ctx, IOService *display, IOService *service,
+                          dhtopo::MatchTier tier, bool preRegister = false) {
     if (!audioEnabled || !ctx || !display || !isDisplayAudioEngine(service)) return false;
     if (service->getProperty(kAudioOwner)) return true;
     if (hasForeignAudioControl(service)) {
@@ -1713,7 +1826,7 @@ bool installAudioControls(DisplayContext *ctx, IOService *display, IOService *se
     unsigned volume = 50;
     bool mute = false, valid = false;
     audioCacheRead(ctx, volume, mute, valid);
-    if (!valid) {
+    if (!valid && !preRegister) {
         if (primeAudioState(ctx, display)) {
             audioCacheRead(ctx, volume, mute, valid);
         }
@@ -1721,7 +1834,7 @@ bool installAudioControls(DisplayContext *ctx, IOService *display, IOService *se
     // FR-1.4: Only inject audio controls when the display proves VCP 0x62 support.
     // Never create a dead volume slider on displays without DDC volume capability.
     if (!valid) {
-        setAudioDiag(service, "no-ddc-volume");
+        if (!preRegister) setAudioDiag(service, "no-ddc-volume");
         return false;
     }
 
@@ -1785,15 +1898,113 @@ bool installAudioControls(DisplayContext *ctx, IOService *display, IOService *se
         service->setProperty("DisplayHelperAudioMatchTier", tierStr);
         tierStr->release();
     }
+    if (OSString *stageStr = OSString::withCString(preRegister ? "pre-register" : "post-match")) {
+        service->setProperty("DisplayHelperAudioInjectStage", stageStr);
+        stageStr->release();
+    }
     if (trace) {
-        char line[80];
-        snprintf(line, sizeof(line), "A vol=%u mute=%d mm=%u tier=%s; ",
-                 volume, mute ? 1 : 0, muteModeVal, dhtopo::matchTierName(tier));
+        char line[96];
+        snprintf(line, sizeof(line), "[%us]A vol=%u mute=%d mm=%u tier=%s pre=%d; ",
+                 static_cast<unsigned>(nowNs() / 1000000000ULL),
+                 volume, mute ? 1 : 0, muteModeVal, dhtopo::matchTierName(tier), preRegister ? 1 : 0);
         diagAppend(ctx, display, line);
     }
-    audioPushToSystem(ctx, volume, mute);
-    IOLog("DisplayHelper: audio controls ready (tier=%s)\n", dhtopo::matchTierName(tier));
+    if (!preRegister) {
+        audioPushToSystem(ctx, volume, mute);
+    }
+    IOLog("DisplayHelper: audio controls ready (tier=%s pre=%d)\n",
+          dhtopo::matchTierName(tier), preRegister ? 1 : 0);
     return true;
+}
+
+// M4 hotplug fast path: runs synchronously inside IOAudioEngine::registerService()
+// BEFORE super::registerService() notifies coreaudiod. Does zero I2C and zero fbLock.
+void tryPreRegisterAudio(IOService *engine) {
+    if (!audioEnabled || !managerLock || !isDisplayAudioEngine(engine)) return;
+    if (engine->getProperty(kAudioOwner) || hasForeignAudioControl(engine)) return;
+
+    IOLockLock(managerLock);
+    const bool ready = audioSymbolsReady;
+    IOLockUnlock(managerLock);
+    if (!ready) return;
+
+    discoverExternalDisplays();
+
+    DisplayContext *snap[kMaxDisplays] = {};
+    const size_t dispCount = snapshotActiveContexts(snap, kMaxDisplays);
+    if (dispCount == 0) return;
+
+    IOService *dispObjs[kMaxDisplays] = {};
+    DisplayContext *leasedCtx[kMaxDisplays] = {};
+    dhtopo::DisplayIdentity dispIds[kMaxDisplays];
+    size_t validDispCount = 0;
+
+    for (size_t i = 0; i < dispCount; ++i) {
+        IOService *d = nullptr;
+        uint32_t g = 0;
+        if (!acquireContextLease(snap[i], d, g)) continue;
+        IOLockLock(snap[i]->stateLock);
+        const bool needRefresh = !snap[i]->identity.hasAudioSelector;
+        IOLockUnlock(snap[i]->stateLock);
+        if (needRefresh) refreshFrameIdentityFromDisplay(snap[i], d);
+
+        IOLockLock(snap[i]->stateLock);
+        dispIds[validDispCount] = snap[i]->identity;
+        IOLockUnlock(snap[i]->stateLock);
+        leasedCtx[validDispCount] = snap[i];
+        dispObjs[validDispCount] = d;
+        validDispCount++;
+    }
+
+    if (validDispCount > 0) {
+        dhtopo::AudioEngineIdentity engId = readAudioEngineIdentity(engine);
+        // Count at least 1 eligible engine (this engine itself, not yet registered).
+        size_t eligibleCount = 1;
+        for (const char *cls : kEngineClasses) {
+            OSDictionary *matching = IOService::serviceMatching(cls);
+            if (!matching) continue;
+            OSIterator *it = IOService::getMatchingServices(matching);
+            matching->release();
+            if (!it) continue;
+            while (auto *obj = it->getNextObject()) {
+                auto *svc = OSDynamicCast(IOService, obj);
+                if (svc && svc != engine && isDisplayAudioEngine(svc) &&
+                    (!hasForeignAudioControl(svc) || svc->getProperty(kAudioOwner))) {
+                    eligibleCount++;
+                }
+            }
+            it->release();
+        }
+
+        dhtopo::MatchResult match = dhtopo::matchAudioEngine(engId, dispIds, validDispCount, eligibleCount);
+        if (match.displayIndex >= 0 && static_cast<size_t>(match.displayIndex) < validDispCount) {
+            const size_t idx = static_cast<size_t>(match.displayIndex);
+            DisplayContext *targetCtx = leasedCtx[idx];
+            dhcap::Record cap;
+            if (lookupCapCache(dispIds[idx].edid, cap) && cap.supportsAudio) {
+                IOLockLock(targetCtx->stateLock);
+                targetCtx->audioMax = cap.audioMax;
+                targetCtx->audioMuteMode = cap.muteMode;
+                targetCtx->cachedVolume = cap.lastVolume;
+                targetCtx->cachedMute = cap.lastMute;
+                targetCtx->cacheValid = true;
+                targetCtx->audioPrimeAttempts = 0;
+                IOLockUnlock(targetCtx->stateLock);
+
+                if (installAudioControls(targetCtx, dispObjs[idx], engine, match.tier, /*preRegister=*/true)) {
+                    // Asynchronously split-read real hardware volume/mute after monitor wakes.
+                    scheduleContextCall(targetCtx, targetCtx->audioPrimeCall, 2500);
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < validDispCount; ++i) releaseContextLease(leasedCtx[i], dispObjs[i]);
+}
+
+void audioRegisterServiceHook(IOService *self, IOOptionBits options) {
+    tryPreRegisterAudio(self);
+    if (origAudioRegisterService) origAudioRegisterService(self, options);
 }
 
 bool scanAudioEngines() {
@@ -1979,6 +2190,22 @@ void ioAudioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t 
     audioSymbolsReady = true;
     audioScanAttempts = 0;
     IOLockUnlock(managerLock);
+
+    // M4: Route IOAudioEngine::registerService to inject cached controls before coreaudiod
+    // enumerates a hotplugged engine. Fail-safe: falls back cleanly to matched notification.
+    KernelPatcher::RouteRequest req = {
+        "__ZN13IOAudioEngine15registerServiceEj",
+        audioRegisterServiceHook,
+        origAudioRegisterService
+    };
+    if (!patcher.routeMultiple(id, &req, 1, address, size)) {
+        IOLog("DisplayHelper: IOAudioEngine::registerService hook unavailable (error=%u), using post-match path\n",
+              static_cast<unsigned>(patcher.getError()));
+        patcher.clearError();
+    } else {
+        IOLog("DisplayHelper: IOAudioEngine::registerService hook ready\n");
+    }
+
     IOLog("DisplayHelper: IOAudio symbols ready\n");
     if (audioScanCall) thread_call_enter(audioScanCall);
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — 2026-11-28
+
+- **热插拔 / OSD 输入源切换免 `killall` 自动恢复（M4）**：
+  - 新增纯 C++ 跨热插拔能力缓存 `CapabilityCache.hpp`（附 `capability-test` 宿主机单测），保留已验证显示器的亮度/音量 DDC 能力、量程、`0x8D` 静音模式与最后已知值。
+  - **亮度前置注入**：重接已缓存 EDID 的显示器时，在 `AppleDisplay::start()` 调用 `doUpdate()`（尚未 `registerService()`）阶段零 I2C 同步发布 `IODisplayParameters.brightness` 与 `model(EDM)`（标记 `DisplayHelperBrightnessInjectStage = "pre-register"`），并维持 2.5s 去抖待 SDR→HDR 稳定后异步校准真实亮度。
+  - **音量前置注入**：在 `IOAudioFamily` 上 fail-safe 路由 `IOAudioEngine::registerService(IOOptionBits)`，在通知 `coreaudiod` 之前零 I2C 同步挂好 `IOAudioLevelControl` / `IOAudioToggleControl`（标记 `DisplayHelperAudioInjectStage = "pre-register"`），随后由 `audioPrimeWorker` 异步拆分重读 `0x62`/`0x8D` 并同步最新硬件状态；若路由失败自动降级回 `gIOMatchedNotification`。
+  - 真机验证（RX 6900 XT + RV300 Pro Max）：重启后物理插拔 DP 线与 OSD 切换输入源均自动恢复原生亮度条、音量条与键盘音量键，无需 `killall corebrightnessd coreaudiod ControlCenter`。
+
 ## 0.3.1 — 2026-11-28
 
 - **SDR↔HDR / 显示模式切换亮度自动同步**：修复开机锁屏（SDR）进入桌面切入 HDR 后系统面板仍停在旧亮度的问题——忽略 CoreBrightness 登录时的同值回写，在 `IODisplay::doUpdate` 后执行 2.5s 去抖两阶段拆分补读（失败时最多有界重试 2 次覆盖慢切换显示器），并通过 `updateBrightnessValue` 原地刷新面板。

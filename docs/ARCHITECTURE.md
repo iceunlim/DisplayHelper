@@ -26,6 +26,7 @@ AppleGFXHDAEngineOutputDP/HDMI[j] ──→ TopologyMatcher ──→ DisplayCon
 - `Plugin.cpp`：Per-Display `DisplayContext` 管理、IOGraphics 亮度 hook、多 I2C 总线发现、两阶段拆读、多类音频引擎监听与 `IOAudioControl` 注入。
 - `DDCProtocol.hpp`：无内核依赖的 DDC/CI 编解码、量程换算与 `0x8D` 静音模式判别（宿主机单测）。
 - `TopologyMatcher.hpp`：无内核依赖的 EDID 指纹解析、`IOAudioEngineGlobalUniqueID` 解析与三层硬件拓扑配对算法（宿主机单测）。
+- `CapabilityCache.hpp`：无内核依赖的跨热插拔 EDID 能力与最近值缓存（最多 16 项，宿主机单测）。
 - `Safety.hpp`：默认启用策略、Safe Mode 与独立关闭开关策略（宿主机单测）。
 
 ## 亮度路径（Per-Display）
@@ -55,6 +56,14 @@ v0.2.0 起 `ddcRead` 默认执行两阶段拆分读：
 3. 再次持 `fbLock` 发 11 字节纯读事务（`minReplyDelay = 0`）→ 释放 `fbLock` 与 `ddcLock`（~2–3ms）。
 
 本机 5K@120Hz 稳态实测单次持 `fbLock` 为 **3.2–3.5ms**（开机冷启动首读受初始化影响曾观测到 ~13ms）。仅当 `startIO` 明确返回 `kIOReturnUnsupported` 不支持纯读事务时，才回退单事务读并在 `-dhtrace` 的 `DisplayHelperDdcReadMode` 中标注为 `fallback`；普通未就绪或解码失败直接快速返回，不触发 46ms 持锁。
+
+## 热插拔前置注入（v0.4.0）
+
+热插拔或 OSD 切换输入源时，若等异步 DDC 探测完成再发布亮度参数或音频控件，`corebrightnessd` / `coreaudiod` 在收到 `registerService()` 通知时已将新设备快照为无控件状态。
+
+v0.4.0 通过 `CapabilityCache` + 前置注入解决该时序竞态：
+1. **亮度**：显示器重接时，`AppleDisplay::start()` 会在 `registerService()` 之前调用 `doUpdate()`。`updateHook` 命中 `CapabilityCache` 后零 I2C 同步发布 `IODisplayParameters.brightness` 与 `model(EDM)`（标记 `DisplayHelperBrightnessInjectStage = "pre-register"`），并维持 2.5s 去抖待模式/HDR 稳定后异步校准真实 `0x10`。
+2. **音量**：在 `IOAudioFamily` 上 fail-safe 路由 `IOAudioEngine::registerService(IOOptionBits)`，在调用原 `registerService` 通知 `coreaudiod` 之前命中 `TopologyMatcher` + `CapabilityCache`，零 I2C 同步挂载 `IOAudioLevelControl` / `IOAudioToggleControl`（标记 `DisplayHelperAudioInjectStage = "pre-register"`），随后由 `audioPrimeWorker` 异步拆分重读 `0x62`/`0x8D` 并同步硬件状态。
 
 ## 并发与生命周期模型
 
