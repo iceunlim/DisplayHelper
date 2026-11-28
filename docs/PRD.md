@@ -1,7 +1,7 @@
 # DisplayHelper 产品需求文档（PRD）
 
-- **文档状态**：Living v1.3
-- **当前版本**：v0.4.0
+- **文档状态**：Living v1.4
+- **当前版本**：v0.4.1
 - **目标平台**：Hackintosh（x86_64 + OpenCore + Lilu，macOS Ventura – Tahoe）
 - **运行形态**：纯内核态 Lilu 插件（`.kext`），不引入用户态 App / LaunchAgent / LaunchDaemon，保持 SIP Enabled
 
@@ -67,6 +67,7 @@ DisplayHelper 是一个面向 Hackintosh 的**通用、纯内核态 macOS 外接
      | `-dhnobrightness` | 仅关闭亮度注入，保留音量 |
      | `-dhnoaudio` | 仅关闭音频注入，保留亮度 |
      | `-dhtrace` | 输出 Per-Display 诊断属性到 IORegistry（排障用） |
+     | `-dhbeta` | 在高于 `KernelVersion::Tahoe` 的新 macOS 版本上强制启用 |
 
 2. **原生控件自动让位**：
    - 自动跳过内屏（`AppleBacklightDisplay`）及系统/厂商已原生提供 `IODisplayParameters.brightness` 的显示器（包括仅在 HDR 开启时原生支持亮度、关闭 HDR 后失去原生亮度的动态切换场景：HDR 开自动让位，HDR 关自动接管），且始终不影响 DDC 音量端点发现。
@@ -134,7 +135,7 @@ DisplayHelper 是一个面向 Hackintosh 的**通用、纯内核态 macOS 外接
 | **M1** | v0.2.0 | 内核并发加固、两阶段拆读、默认启用与极简 boot-arg、`0x8D` Quirks | **已完成**（RV300 Pro Max 实测通过） |
 | **M2 + M3（核心）** | v0.3.0 / v0.3.1 | Per-Display `DisplayContext` 槽位复用、移除白名单、多 I2C 总线限流探测、`TopologyMatcher`、按 `0x62` 能力门控、`collect-topology.sh` | **已完成**（RV300 Pro Max 实测通过） |
 | **M3（跨机型验证）** | v0.3.x | 补充其他型号显示器与 HDMI 接口的真实 `ioreg` 拓扑与实测（含 `0x8D` 语义、HDR 切换） | **待补测** |
-| **M4** | v0.4.0 | `CapabilityCache` + 亮度/音量 `registerService()` 前置注入（DP 热插拔与 OSD 输入切换免 `killall` 自动恢复） | **已完成**（RV300 Pro Max 实测通过） |
+| **M4** | v0.4.0 / v0.4.1 | 按端口隔离 `CapabilityCache` + 亮度/音量 `registerService()` 前置注入（热插拔免 `killall`）、内核模块化拆分、状态机单测、多屏 `ddcprobe` 与 GitHub Actions CI | **已完成**（RV300 Pro Max 实测通过） |
 
 ---
 

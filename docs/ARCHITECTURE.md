@@ -22,12 +22,19 @@ AppleGFXHDAEngineOutputDP/HDMI[j] ──→ TopologyMatcher ──→ DisplayCon
 
 ## 组件
 
-- `Kmod.cpp`：Lilu 插件与内核模块入口。
-- `Plugin.cpp`：Per-Display `DisplayContext` 管理、IOGraphics 亮度 hook、多 I2C 总线发现、两阶段拆读、多类音频引擎监听与 `IOAudioControl` 注入。
-- `DDCProtocol.hpp`：无内核依赖的 DDC/CI 编解码、量程换算与 `0x8D` 静音模式判别（宿主机单测）。
-- `TopologyMatcher.hpp`：无内核依赖的 EDID 指纹解析、`IOAudioEngineGlobalUniqueID` 解析与三层硬件拓扑配对算法（宿主机单测）。
-- `CapabilityCache.hpp`：无内核依赖的跨热插拔 EDID 能力与最近值缓存（最多 16 项，宿主机单测）。
-- `Safety.hpp`：默认启用策略、Safe Mode 与独立关闭开关策略（宿主机单测）。
+### 内核模块层（`DisplayHelper/driver/src/`）
+- `Kmod.cpp` / `Plugin.cpp`：Lilu 插件入口、生命周期与 `IOGraphicsFamily` / `IOAudioFamily` 加载挂钩（支持 `-dhoff`、`-dhtrace`、`-dhbeta`）。
+- `DriverState.hpp` / `DisplayContext.cpp`：Per-Display 静态槽位复用、代次（`generation`）与 `inFlight` 租约校验、滑动窗口诊断日志。
+- `DDCTransport.cpp`：多 I2C 总线限流探测、两阶段拆分读与单事务回退。
+- `BrightnessController.cpp`：`IODisplay` hooks、合成 `IODisplayParameters`、前置注入与 SDR↔HDR 去抖补读。
+- `AudioController.cpp`：多类音频引擎监听、前置注入、`0x62` 负缓存与 `IOAudioControl` 挂载。
+
+### 纯逻辑可测试层（宿主机单测）
+- `DDCProtocol.hpp`：DDC/CI 编解码、量程换算与 `0x8D` 静音模式判别。
+- `TopologyMatcher.hpp`：EDID 指纹解析、`IOAudioEngineGlobalUniqueID` 解析与三层硬件拓扑配对算法。
+- `CapabilityCache.hpp`：按 `(EDID + 物理端口)` 隔离的跨热插拔能力与最近值缓存（最多 16 项）。
+- `BrightnessStateMachine.hpp`：亮度生命周期、同值回写过滤与去抖状态机。
+- `Safety.hpp`：默认启用策略、Safe Mode 与独立关闭开关策略。
 
 ## 亮度路径（Per-Display）
 

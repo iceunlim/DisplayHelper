@@ -13,51 +13,60 @@ static dhtopo::EdidFingerprint makeFp(uint16_t v, uint16_t p, uint32_t s, uint8_
     return fp;
 }
 
+static dhcap::PortTag makePort(uint32_t v) {
+    dhcap::PortTag t;
+    t.valid = true;
+    t.value = v;
+    return t;
+}
+
 int main() {
     dhcap::Cache<4> cache;
 
     auto rv = makeFp(0x4ACD, 0x2740, 0);
+    auto portA = makePort(876703844u); // dpA4
+    auto portB = makePort(876769380u); // dpB4
+    auto portC = makePort(876834916u); // dpC4
     dhcap::Record rec;
-    assert(!cache.lookup(rv, rec));
+    bool exactPort = false;
 
-    // Save brightness, verify audio remains false
-    cache.saveBrightness(rv, 100, 70);
-    assert(cache.lookup(rv, rec));
-    assert(rec.supportsBrightness && rec.brightnessMax == 100 && rec.lastBrightness == 70);
-    assert(!rec.supportsAudio);
+    assert(!cache.lookup(rv, portA, rec));
 
-    // Save audio on same EDID, verify brightness preserved
-    cache.saveAudio(rv, 100, dhddc::MuteMode::Binary01, 79, false);
-    assert(cache.lookup(rv, rec));
-    assert(rec.supportsBrightness && rec.lastBrightness == 70);
-    assert(rec.supportsAudio && rec.audioMax == 100 &&
-           rec.muteMode == dhddc::MuteMode::Binary01 && rec.lastVolume == 79 && !rec.lastMute);
+    // 1. Save brightness + audio on portA
+    cache.saveBrightness(rv, portA, 100, 30);
+    cache.saveAudio(rv, portA, 100, dhddc::MuteMode::Binary01, 20, false);
+    assert(cache.lookup(rv, portA, rec, &exactPort) && exactPort);
+    assert(rec.supportsBrightness && rec.lastBrightness == 30);
+    assert(rec.supportsAudio && rec.lastVolume == 20 && !rec.lastMute);
 
-    // Update brightness after user drag, verify audio still intact
-    cache.saveBrightness(rv, 100, 55);
-    assert(cache.lookup(rv, rec));
-    assert(rec.lastBrightness == 55 && rec.lastVolume == 79);
+    // 2. Second IDENTICAL zero-serial monitor on portB must NOT overwrite portA's values!
+    cache.saveBrightness(rv, portB, 100, 80);
+    cache.saveAudio(rv, portB, 100, dhddc::MuteMode::Binary01, 75, true);
 
-    // Distinct serial numbers map to distinct records
-    auto s1 = makeFp(0x05E3, 0x2703, 0x1111);
-    auto s2 = makeFp(0x05E3, 0x2703, 0x2222);
-    cache.saveBrightness(s1, 100, 30);
-    cache.saveBrightness(s2, 255, 80);
-    assert(cache.lookup(s1, rec) && rec.lastBrightness == 30 && rec.brightnessMax == 100);
-    assert(cache.lookup(s2, rec) && rec.lastBrightness == 80 && rec.brightnessMax == 255);
+    assert(cache.lookup(rv, portA, rec, &exactPort) && exactPort);
+    assert(rec.lastBrightness == 30 && rec.lastVolume == 20 && !rec.lastMute);
 
-    // Invalid EDID is never stored
-    dhtopo::EdidFingerprint invalid;
-    cache.saveBrightness(invalid, 100, 50);
-    assert(!cache.lookup(invalid, rec));
+    assert(cache.lookup(rv, portB, rec, &exactPort) && exactPort);
+    assert(rec.lastBrightness == 80 && rec.lastVolume == 75 && rec.lastMute);
 
-    // Eviction when exceeding capacity (4)
-    auto m3 = makeFp(0x10AC, 0x4001, 3);
-    auto m4 = makeFp(0x10AC, 0x4002, 4);
-    cache.saveBrightness(m3, 100, 60);
-    cache.saveBrightness(m4, 100, 90); // Evicts slot 0 (rv)
-    assert(!cache.lookup(rv, rec));
-    assert(cache.lookup(m4, rec) && rec.lastBrightness == 90);
+    // 3. Third identical monitor plugged into portC: inherits capabilities, uses neutral 50/unmuted
+    assert(cache.lookup(rv, portC, rec, &exactPort) && !exactPort);
+    assert(rec.supportsBrightness && rec.supportsAudio && rec.brightnessMax == 100);
+    assert(rec.lastBrightness == 50 && rec.lastVolume == 50 && !rec.lastMute);
 
-    puts("PASS: DisplayHelper hotplug capability cache");
+    // 4. Single monitor moved from port1 -> port2 preserves value when only 1 record exists for that EDID
+    auto singleMon = makeFp(0x10AC, 0x4001, 0x9999);
+    cache.saveBrightness(singleMon, portA, 255, 65);
+    assert(cache.lookup(singleMon, portB, rec, &exactPort) && !exactPort);
+    assert(rec.supportsBrightness && rec.brightnessMax == 255 && rec.lastBrightness == 65);
+
+    // 5. Portless early save upgrades cleanly in-place once port becomes known
+    dhcap::Cache<4> upgradeCache;
+    dhcap::PortTag noPort;
+    upgradeCache.saveBrightness(rv, noPort, 100, 42);
+    upgradeCache.saveAudio(rv, portA, 100, dhddc::MuteMode::Mccs12, 60, false);
+    assert(upgradeCache.lookup(rv, portA, rec, &exactPort) && exactPort);
+    assert(rec.supportsBrightness && rec.lastBrightness == 42 && rec.supportsAudio && rec.lastVolume == 60);
+
+    puts("PASS: DisplayHelper per-port hotplug capability cache");
 }

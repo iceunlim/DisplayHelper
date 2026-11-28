@@ -1,64 +1,49 @@
 # Testing
 
-## 主机侧测试
+## 1. 宿主机单元测试
 
 ```bash
 cd DisplayHelper/driver
 ./build.sh Release
 ```
 
-构建会运行：
+构建过程会自动编译并执行 5 组无内核依赖的宿主机单元测试（`-Wall -Wextra -Werror`）：
 
-- `ddc-test`：DDC/CI 包校验、亮度/音量/静音编解码、百分比换算、目标 EDID 匹配；
-- `safety-test`：passive、Safe Mode、音频 opt-in 策略。
+- `ddc-test`：DDC/CI GetVCP/SetVCP 编解码、非连续 VCP（`reply[5] != 0`）、`0x8D` 三种静音模式（`Binary01`、`Mccs12`、`VolumeFallback`）及百分比换算。
+- `safety-test`：默认启用、Safe Mode（`-x`）、`-dhoff`、`-dhnobrightness`、`-dhnoaudio` 门控策略。
+- `topology-test`：单屏、多不同屏、多同款全 0 序列号屏、带序列号同款屏及歧义安全降级的三层拓扑配对逻辑。
+- `capability-test`：按 `(EDID + 物理端口)` 隔离的跨热插拔能力与数值缓存（确保多台全 0 序列号同款屏数值互不串台）。
+- `state-test`：亮度状态机与去抖逻辑（覆盖 CoreBrightness 登录同值回写过滤、前置注入后突发 `doUpdate` 保持 2.5s 去抖、SDR↔HDR 切换补读等回归场景）。
 
-## DDC 诊断
-
-```bash
-cd tools
-clang -O2 -o ddcprobe ddcprobe.c -framework IOKit -framework CoreGraphics
-./ddcprobe
-```
-
-读取目标显示器：
-
-```text
-vcp=0x10 current=... maximum=100
-vcp=0x62 current=... maximum=100
-vcp=0x8d current=... maximum=1
-```
-
-写入测试（会改变显示器状态）：
+## 2. 用户态多屏 DDC 诊断（无需重启）
 
 ```bash
-./ddcprobe --set 0x10=50
-./ddcprobe --set 0x62=40
+clang -O2 -Wall -Wextra -Werror -o tools/ddcprobe tools/ddcprobe.c -framework IOKit -framework CoreFoundation
+./tools/ddcprobe
 ```
 
-## 实机启动验证
+- 自动遍历所有挂有外接 `AppleDisplay` 的 `IOFramebuffer` 及其全部 I2C 总线，输出 `0x10`（亮度）、`0x62`（音量）、`0x8D`（静音）等 VCP 当前值、量程与类型。
+- 指定显示器写入测试（会改变硬件状态）：
 
-按阶段进行，避免把多个变量混在一起：
+```bash
+./tools/ddcprobe --display 0 --set 0x10=50
+./tools/ddcprobe --display 0 --set 0x62=40
+```
 
-| 阶段 | boot-args | 预期 |
+## 3. 真机验收清单
+
+| 场景 | 操作 | 预期结果 |
 |---|---|---|
-| Passive | 无 `-dhenable` | 正常启动，kext 不执行功能 |
-| 亮度 | `-dhenable` | 亮度滑条可用，调节时不出现光标卡顿，无 panic |
-| 音频 | `-dhenable -dhaudio` | 出现音量/静音控制，初始值与显示器实际音量一致 |
-| 持久化 | 重启 | 亮度/音量/静音保持 |
-| HDR | HDR 开关 | 控件和 DDC 仍可用 |
-| 卡顿回归 | 任意阶段 | 静置 1 分钟不应出现周期性（约数秒一次）的光标冻结 |
-| 热插拔 | 插拔 DP | 需按 Limitations 刷新 daemon |
+| **默认零配置启动** | 不带任何 DisplayHelper boot-arg 启动 | 驱动正常加载，亮度与音量滑条、键盘音量/静音键可用，无 Panic |
+| **初始值与 SDR→HDR 同步** | 开启 HDR 的显示器重启进入桌面 | 锁屏切入桌面 HDR 后约 2.5s，系统亮度自动与显示器 OSD 的 HDR 亮度一致 |
+| **流畅度验证** | 5K@120Hz 下开机、唤醒、拖动滑条 | 无周期性或单次肉眼可见光标卡顿（`-dhtrace` 下 `DisplayHelperDdcLockUs` 稳态 ≤ 5000 μs） |
+| **DP 热插拔 / 切信号源** | 拔插 DP 线或 OSD 切输入源再切回（不执行 `killall`） | 亮度条与音量条自动存活（`InjectStage = "pre-register"`），数值准确 |
+| **逃生开关** | 分别测试 `-dhnobrightness`、`-dhnoaudio`、`-dhoff` | 对应子系统或整个驱动按预期关闭 |
 
-## 系统验证
+## 4. 一键采集拓扑与状态
 
 ```bash
-cd tools
-./verify.command
+./tools/collect-topology.sh
+# 或交互式检查（含无用户态进程核验）：
+./tools/verify.command
 ```
-
-检查：
-
-- `kmutil showloaded` 是否有 DisplayHelper；
-- `AppleDisplay` 上是否有 `DisplayHelperBrightnessRange`；
-- 音频引擎是否有 `DisplayHelperAudioControls`；
-- 最近日志中是否有 `DisplayHelper` 错误。

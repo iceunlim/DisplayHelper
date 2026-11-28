@@ -1,23 +1,12 @@
 #!/bin/sh
-set -u
-echo "== OS =="
-sw_vers
-echo
-echo "== Loaded kexts =="
-kmutil showloaded 2>/dev/null | grep -iE "Lilu|IOAudioFamily|AppleGFXHDA|DisplayHelper" || true
-echo
-echo "== AppleDisplay parameters =="
-ioreg -lw0 -c AppleDisplay 2>/dev/null | grep -E '"(DisplayHelper|IODisplayParameters)' | head -40 || true
-echo
-echo "== Audio controls =="
-ioreg -lw0 -c IOAudioLevelControl 2>/dev/null | grep -E '"IOAudioControl(Type|SubType|Value|Channel|Usage)' | head -20 || true
-ioreg -lw0 -c IOAudioToggleControl 2>/dev/null | grep -E '"IOAudioControl(Type|SubType|Value|Channel|Usage)' | head -20 || true
-echo
-echo "== Logs =="
-log show --last 10m --style compact --predicate 'eventMessage CONTAINS "DisplayHelper"' 2>/dev/null | tail -40 || true
-echo
-echo "== No user-space helper =="
-ps aux 2>/dev/null | grep -i displayhelper | grep -v grep || true
-launchctl list 2>/dev/null | grep -i displayhelper || true
-echo
-echo "Done. Check Control Center / menu bar / keyboard HUD next."
+# Quick interactive verification wrapper around collect-topology.sh.
+set -eu
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+"$SCRIPT_DIR/collect-topology.sh"
+echo ""
+echo "=== 6. Zero User-Space Helper Check ==="
+ps aux 2>/dev/null | grep -i displayhelper | grep -v grep | grep -v "verify.command" | grep -v "collect-topology" || echo "(none running)"
+launchctl list 2>/dev/null | grep -i displayhelper || echo "(no LaunchAgent/Daemon)"
+echo ""
+echo "Done. Verify Control Center sliders and keyboard volume/mute HUD."

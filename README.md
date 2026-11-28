@@ -14,7 +14,7 @@ DisplayHelper 是一个面向 Hackintosh（x86_64 + OpenCore + Lilu）的纯内�
 
 ## 兼容性与验证状态
 
-当前版本：**0.4.0**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
+当前版本：**0.4.1**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
 
 - **已真机单屏验证**：macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max**（DP，两阶段拆读稳态 3.2–3.5ms，第一层 `selector` 匹配，开机 SDR→HDR 自动同步，**DP 热插拔与 OSD 输入源切换免 `killall` 自动恢复**）。
 - **待实测项**：
@@ -50,7 +50,8 @@ cd DisplayHelper/driver
 - `ddc-test`：DDC/CI 编解码、非连续 VCP、`0x8D` 三种静音模式
 - `safety-test`：默认启用与 Safe Mode / 独立关闭策略
 - `topology-test`：单屏、多不同屏、多同款屏（含全 0 序列号）与歧义降级拓扑配对逻辑
-- `capability-test`：跨热插拔 EDID 能力缓存与淘汰策略
+- `capability-test`：按 `(EDID + 物理端口)` 隔离的跨热插拔能力与数值缓存
+- `state-test`：亮度状态机与去抖逻辑（回写过滤、前置注入去抖、SDR↔HDR 切换）
 
 ### 3. 安装到 OpenCore
 
@@ -87,6 +88,7 @@ cd DisplayHelper/driver
 | `-dhnobrightness` | 仅关闭亮度注入，保留音量 |
 | `-dhnoaudio` | 仅关闭音频注入，保留亮度 |
 | `-dhtrace` | 在 IORegistry 输出 Per-Display 诊断属性（排障用） |
+| `-dhbeta` | 在高于 `KernelVersion::Tahoe` 的新 macOS 版本上强制启用 |
 | `-x` | Safe Mode 下强制 no-op |
 
 ## 验证与问题反馈
@@ -99,6 +101,8 @@ cd DisplayHelper/driver
 
 ## 文档
 
+- [docs/INSTALL.md](docs/INSTALL.md)：安装与排障指南
+- [docs/TESTING.md](docs/TESTING.md)：单元测试、多屏 DDC 探测与真机验收清单
 - [docs/PRD.md](docs/PRD.md)：产品定位、兼容性矩阵、需求与里程碑进度
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：内核架构与并发模型
 - [docs/LIMITATIONS.md](docs/LIMITATIONS.md)：已知边界与说明

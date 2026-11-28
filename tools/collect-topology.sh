@@ -45,17 +45,17 @@ collect() {
     '
     echo ""
 
-    echo "=== 5. DDC/CI Probe (Main Display) ==="
-    if [ -x "$SCRIPT_DIR/ddcprobe" ]; then
-        "$SCRIPT_DIR/ddcprobe" 2>&1 || true
-    elif [ -f "$SCRIPT_DIR/ddcprobe.c" ] && command -v clang >/dev/null 2>&1; then
+    echo "=== 5. DDC/CI Probe (All Connected External Displays) ==="
+    if [ -f "$SCRIPT_DIR/ddcprobe.c" ] && command -v clang >/dev/null 2>&1; then
         tmpbin="/tmp/dh_ddcprobe_$$"
-        if clang -O2 -o "$tmpbin" "$SCRIPT_DIR/ddcprobe.c" -framework IOKit -framework CoreGraphics 2>/dev/null; then
+        if clang -O2 -o "$tmpbin" "$SCRIPT_DIR/ddcprobe.c" -framework IOKit -framework CoreFoundation 2>/dev/null; then
             "$tmpbin" 2>&1 || true
             rm -f "$tmpbin"
         else
             echo "(ddcprobe build failed)"
         fi
+    elif [ -x "$SCRIPT_DIR/ddcprobe" ]; then
+        "$SCRIPT_DIR/ddcprobe" 2>&1 || true
     else
         echo "(ddcprobe unavailable)"
     fi

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 — 2026-11-28
+
+- **多台全 0 序列号同款屏缓存隔离**：`CapabilityCache` 增加物理端口维度（`audio-selector` / `IOFBDependentIndex`），同款零序列号屏各自保存独立亮度与音量，跨端口仅继承能力元数据而不互相覆盖数值。
+- **Worker 代次（`generation`）完整校验与负缓存**：4 个异步 worker 在 I/O 唤醒后均校验 `isLeaseCurrent(ctx, gen)`，快速插拔失效时立即复位 `busy` 退出；已证明 I2C 可用但连续 3 次探测 `0x62` 失败的显示器标记 `audioUnsupported` 负缓存，不再重复探测；`installAudioControls` 增加 `ctx` 已绑定引擎防重入保护。
+- **前置注入热路径去全局锁**：`tryPreRegisterAudio` 在活跃槽位非空且命中 Tier 1/2 时跳过全局 `IOService::getMatchingServices` 扫描，仅在需要 Tier 3 单屏兜底时才遍历统计引擎数。
+- **内核代码模块化拆分 + 状态机单测**：将原 2,315 行的 `Plugin.cpp` 拆分为 `DriverState.hpp`、`DisplayContext.cpp`、`DDCTransport.cpp`、`BrightnessController.cpp`、`AudioController.cpp`、`Plugin.cpp`；抽离纯 C++ `BrightnessStateMachine.hpp` 并新增 `state-test` 宿主机单测；`PluginConfiguration` 补齐 `-dhbeta` 与 `debugArgs`。
+- **多屏诊断工具、文档同步与开源 CI**：重写 `tools/ddcprobe.c` 支持遍历所有外接显示器与全部 I2C 总线并放开 `reply[5]`；同步更新 `docs/INSTALL.md`、`docs/TESTING.md`、`tools/verify.command`；新增 `scripts/package-release.sh` 与 GitHub Actions CI 工作流（`.github/workflows/ci.yml`）。
+
 ## 0.4.0 — 2026-11-28
 
 - **热插拔 / OSD 输入源切换免 `killall` 自动恢复（M4）**：
