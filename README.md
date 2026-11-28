@@ -1,32 +1,23 @@
 # DisplayHelper
 
-DisplayHelper 是一个自用的 macOS 外接显示器控制 kext，通过 DDC/CI 为外接显示器提供原生亮度、音量、静音和持久化体验。
-
-项目是 **Lilu 插件**，运行在 macOS 内核中，不依赖用户态 App、LaunchAgent 或守护进程。默认 passive：未显式启用时不会执行任何功能代码。
+DisplayHelper 是一个纯内核态的 macOS 通用外接显示器原生亮度与音量驱动（Lilu 插件），通过 DDC/CI 为外接显示器还原 macOS 原生亮度、音量、静音与重启恢复体验，不依赖任何用户态 App、LaunchAgent 或守护进程。
 
 ## 特性
 
-- 原生亮度滑条、控制中心、OSD 同步
-- DDC 音量/静音，Control Center 与键盘音量键可用
-- 亮度、音量、静音在重启后恢复（依赖显示器保存的 DDC 状态）
-- HDR 开启/关闭后控件继续可用
-- 目标显示器 EDID 白名单，只对指定设备写 DDC
-- 运行期只写不读：DDC 读要等显示器回复，会占住显示管线约 47ms，导致光标和画面可见卡顿
-- 失败安全：驱动加载失败或功能异常不会阻塞启动
-- SIP 保持 enabled，不需要关闭 SIP
+- **开箱即用、零必填参数**：默认自动发现所有外接 `AppleDisplay`，按硬件实际 DDC/CI 能力启用亮度与音量，无需修改源码或维护 EDID 白名单。
+- **原生亮度体验**：控制中心、系统设置亮度滑条、OSD 同步、HDR 开启/关闭自动让位与接管（原生亮度存在时自动跳过，消失时自动接管）。
+- **原生音量与静音**：支持 DP/HDMI 及核显音频引擎（`AppleGFXHDAEngineOutputDP` / `HDMI`、`AppleHDAEngineOutputDP` / `HDMI`），控制中心与键盘音量/静音键可用；自动适配 MCCS `0x8D` 静音语义（`1/2`、`0/1` 及不支持 `0x8D` 时的 `0x62=0` 降级）。
+- **多屏与同款屏架构就绪**：每台显示器独立 `DisplayContext` 上下文（独立锁、写入队列、多 I2C 总线自动探测与热插拔释放）；音频采用三层硬件拓扑配对（`audio-selector` 精确 1:1 → EDID+端口索引 → 单屏兜底），多屏歧义时安全降级、绝不误绑。
+- **两阶段拆分 DDC 读（UI 零阻塞）**：将 40ms 显示器回复等待移出 `IOFramebuffer::fbLock`，单次持锁时间从 ~47ms 降至 ~3.4ms（实测 5K@120Hz 无感知卡顿）。
+- **安全设计**：Safe Mode（`-x`）与 `-dhoff` 强制 no-op；SIP 保持 enabled；所有初始化失败自动退回 passive，不阻塞启动。
 
 ## 状态
 
-当前版本：**0.1.14**
+当前版本：**0.3.0**
 
-已在以下环境验证：
-
-- macOS 26.7.3 / Darwin 25.6.0 / x86_64
-- OpenCore + Lilu 1.7.2
-- AMD RX 6900 XT
-- 目标显示器：RV300 Pro Max（5120×2880，HDR）
-
-其他显示器需要修改 `DisplayHelper/driver/src/Target.hpp` 中的 EDID 匹配规则。
+验证状态：
+- **真机单屏已验证**：macOS 26.7.3 / Darwin 25.6.0 / x86_64、OpenCore + Lilu 1.7.2、AMD RX 6900 XT、RV300 Pro Max（5120×2880，HDR，两阶段拆读 `3.4ms`，第一层 `selector` 精确匹配）。
+- **多屏 / 同款屏**：已通过宿主机仿真测试（单屏、双不同屏、双同款全 0 序列号屏、歧义安全降级）；真实双屏硬件环境待补测。
 
 ## 快速开始
 
@@ -54,20 +45,14 @@ cd DisplayHelper/driver
 DisplayHelper/driver/build/Release/DisplayHelper.kext
 ```
 
-构建过程会同时运行：
-
-- `ddc-test`：DDC 编解码与目标匹配
-- `safety-test`：fail-safe / audio 策略
+构建过程会同时运行宿主机单元测试：
+- `ddc-test`：DDC/CI 编解码、非连续 VCP、`0x8D` 三种静音模式
+- `safety-test`：默认启用与 Safe Mode / 独立关闭策略
+- `topology-test`：单屏、多不同屏、多同款屏（含全 0 序列号）与歧义降级拓扑配对
 
 ### 3. 安装到 OpenCore
 
-把 `DisplayHelper.kext` 放入：
-
-```text
-EFI/OC/Kexts/DisplayHelper.kext
-```
-
-在 `config.plist` 的 `Kernel → Add` 中加入，放在 Lilu 之后：
+把 `DisplayHelper.kext` 放入 `EFI/OC/Kexts/DisplayHelper.kext`，在 `config.plist` 的 `Kernel → Add` 中加入并放在 **Lilu 之后**：
 
 ```xml
 <dict>
@@ -90,38 +75,24 @@ EFI/OC/Kexts/DisplayHelper.kext
 </dict>
 ```
 
-### 4. 启用功能
+### 4. 配置参数（日常无需填写）
 
-默认 passive，需要 boot-arg 显式开启：
-
-```text
--dhenable
-```
-
-音频是独立选项：
-
-```text
--dhenable -dhaudio
-```
-
-完整参数：
+v0.2.0 起驱动**默认启用**亮度与音量，日常使用不需要任何 boot-arg。仅在排障或特殊逃生场景下提供以下可选参数：
 
 | 参数 | 作用 |
 |---|---|
-| `-dhenable` | 启用 kext；不添加时完全 passive |
-| `-dhaudio` | 启用音量/静音；未添加时只启用亮度 |
-| `-dhtrace` | 输出 DDC/调试日志 |
-| `-dhtargetall` | 对所有显示器生效（调试用，不建议） |
-| `-dhoff` | Lilu 禁用插件 |
+| `-dhoff` | 完全禁用插件（Lilu 标准逃生开关） |
+| `-dhnobrightness` | 仅关闭亮度注入，保留音量 |
+| `-dhnoaudio` | 仅关闭音频注入，保留亮度 |
+| `-dhtrace` | 在 IORegistry 输出 Per-Display 诊断属性（排障用） |
 | `-x` | Safe Mode 下强制 no-op |
-
-> 建议先只加 `-dhenable` 验证亮度，确认稳定后再加 `-dhaudio`。
 
 ## 验证
 
 ```bash
 kmutil showloaded | grep -i displayhelper
-ioreg -lw0 -c AppleDisplay | grep -E 'brightness|DisplayHelperBrightness'
+ioreg -r -l -w0 -c IODisplayConnect | grep -E 'DisplayHelper'
+ioreg -r -l -w0 -c AppleGFXHDAEngineOutputDP | grep -E 'DisplayHelper'
 ```
 
 控制中心应出现亮度/音量滑条；键盘音量键、静音键应产生系统 HUD。
@@ -136,50 +107,12 @@ clang -O2 -o ddcprobe ddcprobe.c -framework IOKit -framework CoreGraphics
 
 ## 已知限制
 
-- **DP 插拔 / OSD 输入切换**：macOS 的 CoreBrightness、CoreAudio、Control Center 是用户态组件，不会重新枚举 kext 合成的 provider/control。热插拔后可能需要：
+- **DP 插拔 / OSD 输入切换**：macOS 用户态组件（`corebrightnessd`、`coreaudiod`、`ControlCenter`）在部分热插拔场景下不会自动重新枚举合成的 provider/control，详见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
+- **显示器 OSD 手动改动不回同步**：运行期采用“挂接/重枚举时读一次，调节只写不读”模型，避免高频轮询干扰不同品牌显示器固件。
+- **自动亮度**：显示器 OSD 自动亮度不更新 DDC `0x10`，不支持原生自动亮度。
+- **音量曲线**：系统音量百分比与 DDC `0x62` 为 macOS 对数曲线一一对应（写读闭环一致，非故障）。
 
-  ```bash
-  sudo killall corebrightnessd coreaudiod ControlCenter
-  ```
-
-  等待几秒；若控制中心亮度仍不刷新，在“系统设置 → 显示器”里轻微调一次亮度。
-
-- **自动亮度**：该显示器 OSD 自动亮度不更新 DDC `0x10`，macOS 无法同步，v1 不支持。
-
-- **显示器 OSD 手动改动不会回同步**：运行期不做 DDC 读，用显示器按键改亮度/音量不会反映到系统滑条；系统滑条显示的是系统最后写入的值。原因见下一条。
-
-- **为什么不轮询**：DDC 读必须等显示器回复（`minReplyDelay = 40ms`，实测整笔事务约 47ms），写不需要回复（实测约 3ms），读的代价高一个数量级，且延迟下限由显示器回复时间决定，异步提交也省不掉。因此 kext 采用与 Windows / Linux 相同的模型：只在挂上显示器时读（开机、重新枚举），之后只写不读。
-- **键盘亮度键**：macOS 外接屏亮度键支持有限，F1/F2 通常只作用于内屏。
-- **音量曲线**：系统音量百分比与 DDC `0x62` 数值非线性对应，属于 macOS 音量曲线，不是故障。
-- **目标设备**：只对白名单 EDID 生效，避免误写其他显示器。
-
-详见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
-
-## 项目结构
-
-```text
-.
-├── DisplayHelper/driver/     # kext 源码、Info.plist、构建脚本、测试
-├── docs/                     # 安装、架构、限制、测试
-├── scripts/fetch-vendor.sh   # 拉取固定版本构建依赖
-└── tools/                    # DDC 诊断、系统验证脚本
-```
-
-## 安全设计
-
-- kext 默认 passive；只有 `-dhenable` 才安装 hook。
-- Safe Mode（`-x`）和 `-dhoff` 强制 no-op。
-- 音频需要额外 `-dhaudio`，失败不影响亮度。
-- 所有初始化失败都会回到 passive，不阻塞启动。
-- 不修改 SIP，不引入用户态运行时组件。
-
-## 构建依赖
-
-- macOS SDK / Xcode Command Line Tools
-- MacKernelSDK（固定提交）
-- Lilu（固定提交）
-
-运行 `./scripts/fetch-vendor.sh` 自动获取；版本见脚本内固定 commit。
+详见 [docs/PRD.md](docs/PRD.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
 
 ## License
 

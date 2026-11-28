@@ -2,87 +2,67 @@
 
 ## 概览
 
-DisplayHelper 是一个 Lilu 插件 kext，直接挂在 IOGraphics 和 AppleGFXHDA 上，完成：
+DisplayHelper 是一个纯内核态 Lilu 插件 kext，直接挂在 `IOGraphicsFamily`、`AppleGFXHDA` 和 `IOAudioFamily` 上，按 **Per-Display `DisplayContext`** 管理每台外接显示器：
 
 ```text
-系统亮度 UI
+系统亮度 UI (每台屏独立)
     ↕ IODisplayParameters / DisplayServices
-AppleDisplay (合成 brightness provider)
-    ↕ IOFramebufferI2CInterface
-显示器 DDC/CI (0x10)
+AppleDisplay[i] ──→ DisplayContext[i]
+                         ↕ IOFramebufferI2CInterface (多总线自动探测 / 两阶段拆读)
+                    显示器[i] DDC/CI (0x10)
 
-系统音量 UI / 键盘
+系统音量 UI / 键盘 (每台屏独立)
     ↕ IOAudioControl
-AppleGFXHDAEngineOutputDP
-    ↕ IOFramebufferI2CInterface
-显示器 DDC/CI (0x62 / 0x8D)
+AppleGFXHDAEngineOutputDP/HDMI[j] ──→ TopologyMatcher ──→ DisplayContext[i]
+                                                               ↕ IOFramebufferI2CInterface
+                                                          显示器[i] DDC/CI (0x62 / 0x8D)
 ```
 
 没有用户态 Helper、LaunchAgent 或 App。
 
 ## 组件
 
-- `Kmod.cpp`：Lilu 插件入口。
-- `Plugin.cpp`：IOGraphics 亮度 hook、DDC endpoint、音频 control 注入。
-- `DDCProtocol.hpp`：DDC/CI GetVCP / SetVCP 包构造与校验、百分比换算。
-- `Target.hpp`：目标显示器 EDID 匹配。
-- `Safety.hpp`：passive / Safe Mode / 音频 opt-in 策略。
+- `Kmod.cpp`：Lilu 插件与内核模块入口。
+- `Plugin.cpp`：Per-Display `DisplayContext` 管理、IOGraphics 亮度 hook、多 I2C 总线发现、两阶段拆读、多类音频引擎监听与 `IOAudioControl` 注入。
+- `DDCProtocol.hpp`：无内核依赖的 DDC/CI 编解码、量程换算与 `0x8D` 静音模式判别（宿主机单测）。
+- `TopologyMatcher.hpp`：无内核依赖的 EDID 指纹解析、`IOAudioEngineGlobalUniqueID` 解析与三层硬件拓扑配对算法（宿主机单测）。
+- `Safety.hpp`：默认启用策略、Safe Mode 与独立关闭开关策略（宿主机单测）。
 
-## 亮度路径
+## 亮度路径（Per-Display）
 
-1. Hook `IODisplay::doIntegerSet`、`setProperties`、`doUpdate`。
-2. 在目标 `AppleDisplay` 上发布合成的 `IODisplayParameters.brightness`，并设置 `model(EDM)` capability，让 CoreBrightness 把它当成外部显示器亮度 provider。
-3. UI 调节时，只更新 range 内的 `OSNumber`，再 `messageClients("brightness")`；不原地修改 registry 集合。
-4. DDC worker 通过 `IOFramebufferI2CInterface::startIO` 写 `0x10`。
-5. 开机时读一次显示器原始值。开机早期 `IOFramebufferI2CInterface` 往往还没注册（读会以"端点发现失败"告终），因此以事件驱动补读：监听该接口的 `gIOPublishNotification` / `gIOMatchedNotification`，并在 `IODisplay::doUpdate` 到达时补读（分别 1s / 5s 限流）；只有这些事件都没等到时才走 6 次 × 5s 的兜底重试。写入（包括 CoreBrightness 登录时推来的值）不算"已读到硬件值"，不会终止补读。
-6. 显示器重新枚举时（热插拔、HDR 切换、CoreBrightness 重建参数）由 worker 异步补读一次真实值，30 秒限流，读放在自己的线程上，不占 IODisplay 的调用线程。
+1. Hook `IODisplay::doIntegerSet`、`setProperties`、`doUpdate`，全部按 `self`（`AppleDisplay*`）查找对应 `DisplayContext`。
+2. 自动跳过内屏（`AppleBacklightDisplay`）及已有非本驱动发布的 `IODisplayParameters.brightness` 的显示器；若某显示器仅在 HDR 开启时具备原生亮度，关闭 HDR 原生参数消失后自动接管，重新开启 HDR 后自动让位。
+3. UI 调节时只更新 range 内的 `OSNumber` 并 `messageClients("brightness")`，异步 worker 合并连续滑条事件并保持 45ms 写入间隔。
+4. 首次探测失败且从未证明过 DDC 能力的设备（如采集卡）不会发布无效亮度滑条。
 
-## 音量路径
+## 音量路径（多屏与同款屏拓扑配对）
 
-1. 运行时解析 IOAudioFamily 的关键符号，避免 OpenCore prelinked 注入的未定义符号问题。
-2. 以 `gIOMatchedNotification` 监听 `AppleGFXHDAEngineOutputDP`：引擎匹配（start 完成）后由 worker 先补读一次真实音量/静音，再注入 control，覆盖注册前已存在的引擎。`AppleGFXHDAEngine::start` 的 hook 保留作补充，但子类可能覆盖 `start` 导致它不可靠。安装失败时（符号未就绪等）做最多 10 次、间隔 3 秒的 registry 补扫；仅在缓存无效时补读 DDC。
-   安装结果写进引擎属性便于诊断：成功 `DisplayHelperAudioControls = Yes` + `DisplayHelperAudioDiag = ok`，失败 `DisplayHelperAudioDiag` 为 `symbols-missing` / `create-volume-failed` / `create-mute-failed` / `publish-failed`。
-3. 在目标 DP 音频引擎上添加 `IOAudioLevelControl` / `IOAudioToggleControl`。
-4. 音量/静音 handler 通过 DDC 写 `0x62` / `0x8D`。
-5. 引擎匹配后读一次真实音量/静音作为初值；创建控件后把该值通过 `IOAudioControl::hardwareValueChanged` 推回系统，避免 coreaudiod 的旧记忆与硬件各说各话。之后只写不读。
+1. 运行时解析 `IOAudioFamily` 符号，支持 `AppleGFXHDAEngineOutputDP`、`AppleGFXHDAEngineOutputHDMI`、`AppleHDAEngineOutputDP`、`AppleHDAEngineOutputHDMI`。
+2. 自动跳过已存在原生 `IOAudioLevelControl` 的音频引擎（诊断标记 `native-present`）。
+3. 通过 `TopologyMatcher` 建立 `AudioEngine ↔ DisplayContext` 1:1 绑定：
+   - **Tier 1（`selector`）**：比对 `IOFramebuffer` 的 `audio-selector`（如 `<"dpA4">` = `876703844`）与引擎子节点 `AppleGFXHDAAudioSelectorControl*` 的 `IOAudioControlValue`，可唯一区分完全同款且序列号全 0 的显示器。
+   - **Tier 2（`edid`）**：解析 `IOAudioEngineGlobalUniqueID` 尾部 `{Vendor-Product-Serial}`（自动处理 Vendor 字节序）并与端口索引联合消歧。
+   - **Tier 3（`single`）**：仅在 1 台外接屏 + 1 个目标音频引擎时兜底；多屏无法唯一消歧时安全跳过（`ambiguous-topology`）。
+4. 自动探测 VCP `0x8D` 静音模式：`Binary01`（`max=1`, `0/1`）、`Mccs12`（`max=2`, `1/2`）或 `VolumeFallback`（通过 `0x62=0` 模拟静音）。
 
-## DDC 读的代价
+## 两阶段拆分 DDC 读
 
-`GetVCP` 需要给显示器留回复窗口（请求里 `minReplyDelay = 40ms`），本机实测：
+同步 `GetVCP` 若在持有 `IOFramebuffer::fbLock` 时等待 40ms `minReplyDelay`，会阻塞 WindowServer 光标更新与帧提交（实测持锁 ~46–47ms）。
 
-| 事务 | 实测耗时 |
-|---|---|
-| 读 `0x10` / `0x62` / `0x8D` | 约 47 ms |
-| 写 `0x10`（无回复事务） | 约 3 ms |
+v0.2.0 起 `ddcRead` 默认执行两阶段拆分读：
+1. 持 `ddcLock` + `fbLock` 发 5 字节 `GetVCP` 写请求 → **立即释放 `fbLock`**（~2–3ms）。
+2. 无 `fbLock` 状态下等待 40ms（仅持单屏 `ddcLock` 防止并发 DDC 交错，不阻塞显示管线）。
+3. 再次持 `fbLock` 发 11 字节纯读事务（`minReplyDelay = 0`）→ 释放 `fbLock` 与 `ddcLock`（~2–3ms）。
 
-把读的 `minReplyDelay` 降到 20ms 仍要 27ms，降到 10ms 时读取开始失败，没有可用空间：读的延迟下限由显示器的回复时间决定，异步提交也改变不了。
+本机 5K@120Hz 实测单次持 `fbLock` 稳定在 **3.2–3.4ms**（较此前降低 14 倍）。若特定显卡驱动不支持纯读事务，自动回退单事务读并在 `-dhtrace` 的 `DisplayHelperDdcReadMode` 中标注为 `fallback`。
 
-实测补充：用 CVDisplayLink 观测 vsync 间隔，每秒 25 次 DDC 读下回调间隔没有出现空洞（最差 9.3ms，与基线一致）。所以"读会冻结整条显示管线"不能作为结论——被占用的是哪一层我们没能从用户态定位到。可以确定的是读的代价比写高一个数量级，且轮询在高刷高分屏上容易被感知为周期性卡顿。
+## 并发与生命周期模型
 
-因此设计上运行期不做任何轮询读，也不在每次调节后读回，和 Windows / Linux 对 MCCS 显示器的处理一致：
-
-- 量程和初始值只在挂上显示器时读（开机、重新枚举各一次，重枚举 30 秒限流）；
-- 调节只发写事务；
-- 代价是显示器 OSD 的手动改动不会回同步到系统滑条。
-
-## 并发模型
-
-- `stateLock`：pending / busy / cache 等短状态。
-- `ddcLock`：DDC endpoint 发现与 I2C 事务。
-- `thread_call`：亮度写、音频写。
-- 亮度 worker 合并滑条事件：只保留最新值，连续输入时继续合并。
+- 严格锁序：`managerLock` → `ctx->stateLock`；绝不在持有短锁时获取 `ddcLock`、调用 `IOSleep`、执行 I2C I/O 或 `IOWorkLoop::runAction`。
+- 每个 `DisplayContext` 采用引用计数管理；`scheduleContextCall` 在入队前 `retain`，worker 退出或 `thread_call_cancel` 成功时 `release`；监听 `gIOTerminatedNotification` 干净释放拔出设备，避免 UAF 与泄漏。
 
 ## Fail-safe
 
-`begin()` 在任何分配/hook/DDC 之前检查：
-
-- Safe Mode `-x` → no-op；
-- 缺少 `-dhenable` → passive；
-- 音频缺少 `-dhaudio` → 只启用亮度；
-- 分配或 hook 失败 → 释放资源并保持 passive。
-
-因此 kext 加载失败或功能异常不应影响启动或其他显示器。
-
-## 已知边界
-
-CoreBrightness / CoreAudio / Control Center 是用户态组件。kext 可以重建 DDC endpoint 和合成 provider/control，但无法强制这些 daemon 在热插拔后重新枚举。详见 [LIMITATIONS.md](LIMITATIONS.md)。
+- Safe Mode（`-x`）与 `-dhoff` 强制 no-op；
+- `-dhnobrightness` / `-dhnoaudio` 支持独立关闭任一子系统；
+- 音频初始化或配对失败不影响亮度，单台显示器异常不影响其他显示器或系统启动。
