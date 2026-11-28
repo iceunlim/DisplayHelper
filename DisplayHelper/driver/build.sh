@@ -23,7 +23,7 @@ compile(){
  xcrun clang++ -arch x86_64 -std=c++14 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
   -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -nostdinc -nostdinc++ -Wall -Wextra -Wno-unused-parameter -fno-stack-protector \
   -isysroot "$sdk" -I "$headers" -I "$headers/bsd" -I "$lilu" -I src \
-  -DKERNEL -DKERNEL_PRIVATE -DPRODUCT_NAME=DisplayHelper -DMODULE_VERSION=0.2.0 \
+  -DKERNEL -DKERNEL_PRIVATE -DPRODUCT_NAME=DisplayHelper -DMODULE_VERSION=0.3.0 \
   "$@" -c "$source" -o "$object"
 }
 compile src/Plugin.cpp "$build_dir/Plugin.o" "$@" >"$build_dir/Plugin.log" 2>&1
@@ -34,6 +34,9 @@ xcrun clang++ -std=c++14 -Wall -Wextra -Werror -I src tests/ddc-test.cpp -o "$bu
 
 xcrun clang++ -std=c++14 -Wall -Wextra -Werror -I src tests/safety-test.cpp -o "$build_dir/safety-test"
 "$build_dir/safety-test"
+
+xcrun clang++ -std=c++14 -Wall -Wextra -Werror -I src tests/topology-test.cpp -o "$build_dir/topology-test"
+"$build_dir/topology-test"
 bundle="$build_dir/DisplayHelper.kext/Contents"
 mkdir -p "$bundle/MacOS"
 cp Info.plist "$bundle/Info.plist"
