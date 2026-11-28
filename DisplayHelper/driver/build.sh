@@ -23,7 +23,7 @@ compile(){
  xcrun clang++ -arch x86_64 -std=c++14 -mkernel -fapple-kext -fno-exceptions -fno-rtti \
   -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -nostdinc -nostdinc++ -Wall -Wextra -Wno-unused-parameter -fno-stack-protector \
   -isysroot "$sdk" -I "$headers" -I "$headers/bsd" -I "$lilu" -I src \
-  -DKERNEL -DKERNEL_PRIVATE -DPRODUCT_NAME=DisplayHelper -DMODULE_VERSION=0.3.0 \
+  -DKERNEL -DKERNEL_PRIVATE -DPRODUCT_NAME=DisplayHelper -DMODULE_VERSION=0.3.1 \
   "$@" -c "$source" -o "$object"
 }
 compile src/Plugin.cpp "$build_dir/Plugin.o" "$@" >"$build_dir/Plugin.log" 2>&1

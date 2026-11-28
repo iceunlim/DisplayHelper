@@ -1,23 +1,27 @@
 # DisplayHelper
 
-DisplayHelper 是一个纯内核态的 macOS 通用外接显示器原生亮度与音量驱动（Lilu 插件），通过 DDC/CI 为外接显示器还原 macOS 原生亮度、音量、静音与重启恢复体验，不依赖任何用户态 App、LaunchAgent 或守护进程。
+DisplayHelper 是一个面向 Hackintosh（x86_64 + OpenCore + Lilu）的纯内核态外接显示器原生亮度与音量驱动，通过 DDC/CI 为外接显示器还原 macOS 原生亮度、音量、静音与重启恢复体验，不依赖任何用户态 App、LaunchAgent 或守护进程。
 
 ## 特性
 
-- **开箱即用、零必填参数**：默认自动发现所有外接 `AppleDisplay`，按硬件实际 DDC/CI 能力启用亮度与音量，无需修改源码或维护 EDID 白名单。
+- **开箱即用、零必填参数**：默认自动发现所有外接 `AppleDisplay`，按硬件实际 DDC/CI 能力启用亮度与音量，无需维护 EDID 白名单或修改源码。
 - **原生亮度体验**：控制中心、系统设置亮度滑条、OSD 同步、HDR 开启/关闭自动让位与接管（原生亮度存在时自动跳过，消失时自动接管）。
-- **原生音量与静音**：支持 DP/HDMI 及核显音频引擎（`AppleGFXHDAEngineOutputDP` / `HDMI`、`AppleHDAEngineOutputDP` / `HDMI`），控制中心与键盘音量/静音键可用；自动适配 MCCS `0x8D` 静音语义（`1/2`、`0/1` 及不支持 `0x8D` 时的 `0x62=0` 降级）。
-- **多屏与同款屏架构就绪**：每台显示器独立 `DisplayContext` 上下文（独立锁、写入队列、多 I2C 总线自动探测与热插拔释放）；音频采用三层硬件拓扑配对（`audio-selector` 精确 1:1 → EDID+端口索引 → 单屏兜底），多屏歧义时安全降级、绝不误绑。
-- **两阶段拆分 DDC 读（UI 零阻塞）**：将 40ms 显示器回复等待移出 `IOFramebuffer::fbLock`，单次持锁时间从 ~47ms 降至 ~3.4ms（实测 5K@120Hz 无感知卡顿）。
+- **原生音量与静音**：支持外接显示器 HDA 音频引擎，仅在确认显示器支持 VCP `0x62` 时注入控件（不给无扬声器显示器生成无效滑条）；自动适配 MCCS `0x8D` 静音语义（`1/2`、`0/1` 及不支持 `0x8D` 时的 `0x62=0` 降级）。
+- **多屏架构就绪**：每台显示器独立 `DisplayContext`（静态槽位复用、独立锁与写入合并队列、多 I2C 总线探测限流）；音频采用三层拓扑配对（`audio-selector` → `GlobalUniqueID` EDID 指纹+端口索引 → 单屏兜底），多屏歧义时安全跳过、绝不误绑。
+- **两阶段拆分 DDC 读**：将 40ms 显示器回复等待移出 `IOFramebuffer::fbLock`，RX 6900 XT + RV300 Pro Max 稳态实测单次持锁 **3.2–3.5ms**（此前单事务约 46–47ms），仅在驱动不支持纯读事务时回退。
 - **安全设计**：Safe Mode（`-x`）与 `-dhoff` 强制 no-op；SIP 保持 enabled；所有初始化失败自动退回 passive，不阻塞启动。
 
-## 状态
+## 兼容性与验证状态
 
-当前版本：**0.3.0**
+当前版本：**0.3.1**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
 
-验证状态：
-- **真机单屏已验证**：macOS 26.7.3 / Darwin 25.6.0 / x86_64、OpenCore + Lilu 1.7.2、AMD RX 6900 XT、RV300 Pro Max（5120×2880，HDR，两阶段拆读 `3.4ms`，第一层 `selector` 精确匹配）。
-- **多屏 / 同款屏**：已通过宿主机仿真测试（单屏、双不同屏、双同款全 0 序列号屏、歧义安全降级）；真实双屏硬件环境待补测。
+- **已真机单屏验证**：macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max**（DP，两阶段拆读稳态 3.2–3.5ms，冷启动首读偶见 ~13ms，第一层 `selector` 匹配命中）。
+- **待实测项**：
+  - 其他品牌/型号单屏及 HDMI / USB-C 接口；
+  - 多屏 / 同款多屏真实硬件环境（当前纯逻辑单元测试覆盖 DDC 编解码、启动策略与拓扑匹配算法，真实多屏硬件待社区补充）；
+  - Intel 核显 / NVIDIA / MST 菊花链。
+
+欢迎使用 `tools/collect-topology.sh` 采集你的显示与音频拓扑并在 Issue 中反馈，帮助完善多屏与多显卡适配。
 
 ## 快速开始
 
@@ -39,16 +43,12 @@ cd DisplayHelper/driver
 ./build.sh Release
 ```
 
-产物：
+产物：`DisplayHelper/driver/build/Release/DisplayHelper.kext`。
 
-```text
-DisplayHelper/driver/build/Release/DisplayHelper.kext
-```
-
-构建过程会同时运行宿主机单元测试：
+构建过程会同时运行宿主机纯逻辑单元测试：
 - `ddc-test`：DDC/CI 编解码、非连续 VCP、`0x8D` 三种静音模式
 - `safety-test`：默认启用与 Safe Mode / 独立关闭策略
-- `topology-test`：单屏、多不同屏、多同款屏（含全 0 序列号）与歧义降级拓扑配对
+- `topology-test`：单屏、多不同屏、多同款屏（含全 0 序列号）与歧义降级拓扑配对逻辑
 
 ### 3. 安装到 OpenCore
 
@@ -75,9 +75,9 @@ DisplayHelper/driver/build/Release/DisplayHelper.kext
 </dict>
 ```
 
-### 4. 配置参数（日常无需填写）
+### 4. 可选参数（日常无需填写）
 
-v0.2.0 起驱动**默认启用**亮度与音量，日常使用不需要任何 boot-arg。仅在排障或特殊逃生场景下提供以下可选参数：
+驱动默认启用亮度与音量，日常使用不需要配置任何 boot-arg。仅在排障或逃生时使用：
 
 | 参数 | 作用 |
 |---|---|
@@ -87,32 +87,19 @@ v0.2.0 起驱动**默认启用**亮度与音量，日常使用不需要任何 bo
 | `-dhtrace` | 在 IORegistry 输出 Per-Display 诊断属性（排障用） |
 | `-x` | Safe Mode 下强制 no-op |
 
-## 验证
+## 验证与问题反馈
 
 ```bash
-kmutil showloaded | grep -i displayhelper
-ioreg -r -l -w0 -c IODisplayConnect | grep -E 'DisplayHelper'
-ioreg -r -l -w0 -c AppleGFXHDAEngineOutputDP | grep -E 'DisplayHelper'
+./tools/collect-topology.sh
 ```
 
-控制中心应出现亮度/音量滑条；键盘音量键、静音键应产生系统 HUD。
+将输出的拓扑与诊断信息（含 `DisplayHelper*` 与 `ddcprobe` 结果）附在 Issue 中即可快速定位多屏或跨显卡问题。
 
-DDC 诊断工具：
+## 文档
 
-```bash
-cd tools
-clang -O2 -o ddcprobe ddcprobe.c -framework IOKit -framework CoreGraphics
-./ddcprobe
-```
-
-## 已知限制
-
-- **DP 插拔 / OSD 输入切换**：macOS 用户态组件（`corebrightnessd`、`coreaudiod`、`ControlCenter`）在部分热插拔场景下不会自动重新枚举合成的 provider/control，详见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
-- **显示器 OSD 手动改动不回同步**：运行期采用“挂接/重枚举时读一次，调节只写不读”模型，避免高频轮询干扰不同品牌显示器固件。
-- **自动亮度**：显示器 OSD 自动亮度不更新 DDC `0x10`，不支持原生自动亮度。
-- **音量曲线**：系统音量百分比与 DDC `0x62` 为 macOS 对数曲线一一对应（写读闭环一致，非故障）。
-
-详见 [docs/PRD.md](docs/PRD.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
+- [docs/PRD.md](docs/PRD.md)：产品定位、兼容性矩阵、需求与里程碑进度
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：内核架构与并发模型
+- [docs/LIMITATIONS.md](docs/LIMITATIONS.md)：已知边界与说明
 
 ## License
 

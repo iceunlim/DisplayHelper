@@ -38,7 +38,6 @@ using FrameGate = void (*)(IOService *);
 using UpdateFn = bool (*)(IOService *);
 using PropsFn = IOReturn (*)(IOService *, OSObject *);
 using IntSetFn = bool (*)(IOService *, OSDictionary *, const OSSymbol *, UInt32);
-using EngineStartFn = bool (*)(void *, IOService *);
 
 enum class ReadMode : uint8_t {
     None = 0,
@@ -46,10 +45,15 @@ enum class ReadMode : uint8_t {
     Fallback = 2,
 };
 
+// DisplayContext slots are allocated once and reused across hotplug cycles
+// rather than freed while a thread_call worker might still be unwinding.
 struct DisplayContext {
     // Lifecycle managed under managerLock.
     bool active = false;
-    int32_t refCount = 0;
+    uint32_t generation = 0;
+    uint32_t inFlight = 0;
+    IOService *displayKey = nullptr;
+    IOService *display = nullptr; // Retained while active (protected by managerLock)
 
     // Per-display locks (strict order: managerLock -> stateLock; never hold
     // managerLock/stateLock/diagLock while acquiring ddcLock, sleeping, or doing I/O).
@@ -61,11 +65,11 @@ struct DisplayContext {
     thread_call_t primeCall = nullptr;
     thread_call_t audioWriteCall = nullptr;
 
-    // Endpoints (display/frame/iface protected by ddcLock; display pointer key immutable after init).
-    IOService *display = nullptr;
+    // Endpoints (protected by ddcLock).
     IOService *frame = nullptr;
     IOService *iface = nullptr;
     bool ifaceVerified = false;
+    UInt64 lastBusProbeNs = 0;
     bool splitReadDisabled = false;
 
     // Topology identity (protected by stateLock).
@@ -80,6 +84,7 @@ struct DisplayContext {
     bool primeForce = false;
     UInt64 lastAttachReadNs = 0;
     UInt64 lastReadAttemptNs = 0;
+    UInt64 lastUserWriteNs = 0;
 
     unsigned pendingBrightness = 0;
     bool pendingBrightnessValid = false;
@@ -122,7 +127,6 @@ FrameGate fbUnlock = nullptr;
 UpdateFn origUpdate = nullptr;
 PropsFn origProps = nullptr;
 IntSetFn origIntSet = nullptr;
-EngineStartFn origEngineStart = nullptr;
 
 bool trace = false;
 bool brightnessEnabled = true;
@@ -156,9 +160,6 @@ HardwareChangedFn hardwareValueChanged = nullptr;
 
 const char *igPaths[] = {"/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily"};
 KernelPatcher::KextInfo igKext = {"com.apple.iokit.IOGraphicsFamily", igPaths, 1, {true}, {}, 0};
-
-const char *audioPaths[] = {"/System/Library/Extensions/AppleGFXHDA.kext/AppleGFXHDA"};
-KernelPatcher::KextInfo audioKext = {"com.apple.driver.AppleGFXHDA", audioPaths, 1, {true}, {}, 0};
 
 const char *ioAudioPaths[] = {"/System/Library/Extensions/IOAudioFamily.kext/IOAudioFamily"};
 KernelPatcher::KextInfo ioAudioKext = {"com.apple.iokit.IOAudioFamily", ioAudioPaths, 1, {true}, {}, 0};
@@ -237,63 +238,50 @@ dhtopo::EdidFingerprint readEdidFingerprint(IOService *display) {
     return fp;
 }
 
-bool isExternalDisplay(IOService *service) {
-    return service && !service->isInactive() &&
-           !strcmp(service->getMetaClass()->getClassName(), "AppleDisplay") &&
-           readEdidFingerprint(service).valid;
+bool canManageBrightnessForKnownDisplay(IOService *display) {
+    return brightnessEnabled && display && !display->isInactive() && !hasForeignBrightness(display);
 }
 
-bool canManageBrightness(IOService *service) {
-    return brightnessEnabled && isExternalDisplay(service) && !hasForeignBrightness(service);
-}
-
-void destroyContext(DisplayContext *ctx) {
-    if (!ctx) return;
-    if (ctx->writeCall) { thread_call_free(ctx->writeCall); ctx->writeCall = nullptr; }
-    if (ctx->primeCall) { thread_call_free(ctx->primeCall); ctx->primeCall = nullptr; }
-    if (ctx->audioWriteCall) { thread_call_free(ctx->audioWriteCall); ctx->audioWriteCall = nullptr; }
-    if (ctx->audioVolumeControl) { ctx->audioVolumeControl->release(); ctx->audioVolumeControl = nullptr; }
-    if (ctx->audioMuteControl) { ctx->audioMuteControl->release(); ctx->audioMuteControl = nullptr; }
-    if (ctx->audioEngine) { ctx->audioEngine->release(); ctx->audioEngine = nullptr; }
-    if (ctx->iface) { ctx->iface->release(); ctx->iface = nullptr; }
-    if (ctx->frame) { ctx->frame->release(); ctx->frame = nullptr; }
-    if (ctx->display) { ctx->display->release(); ctx->display = nullptr; }
-    if (ctx->diagLock) { IOLockFree(ctx->diagLock); ctx->diagLock = nullptr; }
-    if (ctx->stateLock) { IOLockFree(ctx->stateLock); ctx->stateLock = nullptr; }
-    if (ctx->ddcLock) { IOLockFree(ctx->ddcLock); ctx->ddcLock = nullptr; }
-    IOFree(ctx, sizeof(DisplayContext));
-}
-
-void releaseContext(DisplayContext *ctx) {
-    if (!ctx || !managerLock) return;
-    bool destroy = false;
+// Acquire an in-flight lease on ctx along with a retained IOService* display and generation.
+bool acquireContextLease(DisplayContext *ctx, IOService *&outDisplay, uint32_t &outGen) {
+    outDisplay = nullptr;
+    outGen = 0;
+    if (!ctx || !managerLock) return false;
     IOLockLock(managerLock);
-    if (--ctx->refCount <= 0) destroy = true;
+    if (ctx->active && ctx->display && !ctx->display->isInactive()) {
+        ctx->inFlight++;
+        outDisplay = ctx->display;
+        outDisplay->retain();
+        outGen = ctx->generation;
+        IOLockUnlock(managerLock);
+        return true;
+    }
     IOLockUnlock(managerLock);
-    if (destroy) destroyContext(ctx);
+    return false;
 }
 
-// Schedule a context-bound thread_call safely: retains ctx for the queued execution.
-// If the call was already pending, drops the extra ref immediately.
+void releaseContextLease(DisplayContext *ctx, IOService *display) {
+    if (display) display->release();
+    if (!ctx || !managerLock) return;
+    IOLockLock(managerLock);
+    if (ctx->inFlight > 0) ctx->inFlight--;
+    IOLockUnlock(managerLock);
+}
+
 void scheduleContextCall(DisplayContext *ctx, thread_call_t call, uint64_t delayMs = 0) {
     if (!ctx || !call || !managerLock) return;
     IOLockLock(managerLock);
-    if (!ctx->active) {
-        IOLockUnlock(managerLock);
-        return;
-    }
-    ctx->refCount++;
+    const bool isActive = ctx->active;
     IOLockUnlock(managerLock);
+    if (!isActive) return;
 
-    boolean_t alreadyPending = FALSE;
     if (delayMs > 0) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(static_cast<uint32_t>(delayMs), kMillisecondScale, &deadline);
-        alreadyPending = thread_call_enter_delayed(call, deadline);
+        thread_call_enter_delayed(call, deadline);
     } else {
-        alreadyPending = thread_call_enter(call);
+        thread_call_enter(call);
     }
-    if (alreadyPending) releaseContext(ctx);
 }
 
 void populateFrameIdentity(DisplayContext *ctx, IOService *frame) {
@@ -326,9 +314,9 @@ void populateFrameIdentity(DisplayContext *ctx, IOService *frame) {
     IOLockUnlock(ctx->stateLock);
 }
 
-void refreshFrameIdentityFromDisplay(DisplayContext *ctx) {
-    if (!ctx || !ctx->display || ctx->display->isInactive()) return;
-    if (IORegistryEntry *conn = ctx->display->copyParentEntry(gIOServicePlane)) {
+void refreshFrameIdentityFromDisplay(DisplayContext *ctx, IOService *display) {
+    if (!ctx || !display || display->isInactive()) return;
+    if (IORegistryEntry *conn = display->copyParentEntry(gIOServicePlane)) {
         if (hasClass(conn, "IODisplayConnect")) {
             if (IORegistryEntry *fb = conn->copyParentEntry(gIOServicePlane)) {
                 if (auto *fbSvc = OSDynamicCast(IOService, fb)) {
@@ -341,14 +329,102 @@ void refreshFrameIdentityFromDisplay(DisplayContext *ctx) {
     }
 }
 
+void resetContextState(DisplayContext *ctx, IOService *display, const dhtopo::EdidFingerprint &fp) {
+    IOLockLock(ctx->ddcLock);
+    if (ctx->iface) { ctx->iface->release(); ctx->iface = nullptr; }
+    if (ctx->frame) { ctx->frame->release(); ctx->frame = nullptr; }
+    ctx->ifaceVerified = false;
+    ctx->lastBusProbeNs = 0;
+    ctx->splitReadDisabled = false;
+    IOLockUnlock(ctx->ddcLock);
+
+    IOAudioControl *oldVol = nullptr;
+    IOAudioControl *oldMute = nullptr;
+    IOService *oldEng = nullptr;
+    IOLockLock(ctx->stateLock);
+    oldVol = ctx->audioVolumeControl; ctx->audioVolumeControl = nullptr;
+    oldMute = ctx->audioMuteControl; ctx->audioMuteControl = nullptr;
+    oldEng = ctx->audioEngine; ctx->audioEngine = nullptr;
+    ctx->audioControlsReady = false;
+
+    ctx->identity = dhtopo::DisplayIdentity{};
+    ctx->identity.key = reinterpret_cast<uint64_t>(display);
+    ctx->identity.edid = fp;
+
+    ctx->brightnessMax = 100;
+    ctx->lastBrightness = 0;
+    ctx->brightnessValueValid = false;
+    ctx->hardwareReadOk = false;
+    ctx->primeAttempts = 0;
+    ctx->primeForce = false;
+    ctx->lastAttachReadNs = 0;
+    ctx->lastReadAttemptNs = 0;
+    ctx->lastUserWriteNs = 0;
+    ctx->pendingBrightness = 0;
+    ctx->pendingBrightnessValid = false;
+    ctx->brightnessBusy = false;
+
+    ctx->audioMax = 100;
+    ctx->audioMuteMode = dhddc::MuteMode::Unknown;
+    ctx->cachedVolume = 50;
+    ctx->cachedMute = false;
+    ctx->cacheValid = false;
+    ctx->audioPendingVolume = 0;
+    ctx->audioPendingVolumeValid = false;
+    ctx->audioPendingMute = false;
+    ctx->audioPendingMuteValid = false;
+    ctx->audioBusy = false;
+
+    ctx->doUpdateCount = 0;
+    ctx->ddcStage = 6;
+    ctx->ddcStatus = 0;
+    ctx->ddcReplyBytes = 0;
+    ctx->ddcLockMaxUs = 0;
+    ctx->ddcReadMode = ReadMode::None;
+    ctx->lastDiagPublishNs = 0;
+    IOLockUnlock(ctx->stateLock);
+
+    if (oldVol) oldVol->release();
+    if (oldMute) oldMute->release();
+    if (oldEng) oldEng->release();
+
+    IOLockLock(ctx->diagLock);
+    ctx->diagLog[0] = 0;
+    ctx->diagLogLen = 0;
+    IOLockUnlock(ctx->diagLock);
+}
+
+DisplayContext *allocateContextSlot() {
+    auto *ctx = static_cast<DisplayContext *>(IOMalloc(sizeof(DisplayContext)));
+    if (!ctx) return nullptr;
+    memset(ctx, 0, sizeof(DisplayContext));
+    ctx->stateLock = IOLockAlloc();
+    ctx->ddcLock = IOLockAlloc();
+    ctx->diagLock = IOLockAlloc();
+    ctx->writeCall = thread_call_allocate_with_priority(brightnessWorker, ctx, THREAD_CALL_PRIORITY_LOW);
+    ctx->primeCall = thread_call_allocate_with_priority(primeBrightnessWorker, ctx, THREAD_CALL_PRIORITY_LOW);
+    ctx->audioWriteCall = thread_call_allocate_with_priority(audioWriteWorker, ctx, THREAD_CALL_PRIORITY_LOW);
+    if (!ctx->stateLock || !ctx->ddcLock || !ctx->diagLock ||
+        !ctx->writeCall || !ctx->primeCall || !ctx->audioWriteCall) {
+        if (ctx->writeCall) thread_call_free(ctx->writeCall);
+        if (ctx->primeCall) thread_call_free(ctx->primeCall);
+        if (ctx->audioWriteCall) thread_call_free(ctx->audioWriteCall);
+        if (ctx->diagLock) IOLockFree(ctx->diagLock);
+        if (ctx->stateLock) IOLockFree(ctx->stateLock);
+        if (ctx->ddcLock) IOLockFree(ctx->ddcLock);
+        IOFree(ctx, sizeof(DisplayContext));
+        return nullptr;
+    }
+    return ctx;
+}
+
 DisplayContext *findContextByDisplay(IOService *display) {
     if (!display || !managerLock) return nullptr;
     DisplayContext *found = nullptr;
     IOLockLock(managerLock);
     for (size_t i = 0; i < kMaxDisplays; ++i) {
-        if (contexts[i] && contexts[i]->active && contexts[i]->display == display) {
+        if (contexts[i] && contexts[i]->active && contexts[i]->displayKey == display) {
             found = contexts[i];
-            found->refCount++;
             break;
         }
     }
@@ -366,108 +442,139 @@ DisplayContext *findContextByAudioEngine(IOService *engine) {
         IOLockLock(ctx->stateLock);
         const bool match = ctx->audioEngine == engine;
         IOLockUnlock(ctx->stateLock);
-        if (match) {
-            found = ctx;
-            found->refCount++;
-            break;
-        }
+        if (match) { found = ctx; break; }
     }
     IOLockUnlock(managerLock);
     return found;
 }
 
 DisplayContext *findOrCreateContext(IOService *display) {
-    if (!display || !managerLock || !isExternalDisplay(display)) return nullptr;
+    if (!display || !managerLock || display->isInactive()) return nullptr;
+    // Fast path: already tracked -> skip EDID re-copy and checksum.
     if (DisplayContext *existing = findContextByDisplay(display)) return existing;
 
-    auto *ctx = static_cast<DisplayContext *>(IOMalloc(sizeof(DisplayContext)));
-    if (!ctx) return nullptr;
-    memset(ctx, 0, sizeof(DisplayContext));
-    ctx->active = true;
-    ctx->brightnessMax = 100;
-    ctx->audioMax = 100;
-    ctx->cachedVolume = 50;
-    ctx->ddcStage = 6;
-    ctx->stateLock = IOLockAlloc();
-    ctx->ddcLock = IOLockAlloc();
-    ctx->diagLock = IOLockAlloc();
-    ctx->writeCall = thread_call_allocate_with_priority(brightnessWorker, ctx, THREAD_CALL_PRIORITY_LOW);
-    ctx->primeCall = thread_call_allocate_with_priority(primeBrightnessWorker, ctx, THREAD_CALL_PRIORITY_LOW);
-    ctx->audioWriteCall = thread_call_allocate_with_priority(audioWriteWorker, ctx, THREAD_CALL_PRIORITY_LOW);
-    if (!ctx->stateLock || !ctx->ddcLock || !ctx->diagLock ||
-        !ctx->writeCall || !ctx->primeCall || !ctx->audioWriteCall) {
-        destroyContext(ctx);
-        return nullptr;
-    }
+    if (strcmp(display->getMetaClass()->getClassName(), "AppleDisplay") != 0) return nullptr;
+    dhtopo::EdidFingerprint fp = readEdidFingerprint(display);
+    if (!fp.valid) return nullptr;
 
-    ctx->display = display;
-    ctx->display->retain();
-    ctx->identity.key = reinterpret_cast<uint64_t>(display);
-    ctx->identity.edid = readEdidFingerprint(display);
-
-    // Eagerly resolve parent IOFramebuffer identity for topology matching.
-    if (IORegistryEntry *conn = display->copyParentEntry(gIOServicePlane)) {
-        if (hasClass(conn, "IODisplayConnect")) {
-            if (IORegistryEntry *fb = conn->copyParentEntry(gIOServicePlane)) {
-                if (auto *fbSvc = OSDynamicCast(IOService, fb)) {
-                    if (hasClass(fbSvc, "IOFramebuffer")) populateFrameIdentity(ctx, fbSvc);
-                }
-                fb->release();
-            }
+    // Look for an idle inactive slot to reuse, or allocate a fresh slot.
+    DisplayContext *chosen = nullptr;
+    int emptyIndex = -1;
+    IOLockLock(managerLock);
+    for (size_t i = 0; i < kMaxDisplays; ++i) {
+        if (contexts[i] && contexts[i]->active && contexts[i]->displayKey == display) {
+            DisplayContext *existing = contexts[i];
+            IOLockUnlock(managerLock);
+            return existing;
         }
-        conn->release();
+        if (contexts[i] && !contexts[i]->active && contexts[i]->inFlight == 0 && !chosen) {
+            chosen = contexts[i];
+        } else if (!contexts[i] && emptyIndex < 0) {
+            emptyIndex = static_cast<int>(i);
+        }
+    }
+    IOLockUnlock(managerLock);
+
+    DisplayContext *fresh = nullptr;
+    if (!chosen && emptyIndex >= 0) {
+        fresh = allocateContextSlot();
+        if (!fresh) return nullptr;
     }
 
     DisplayContext *result = nullptr;
+    bool needInit = false;
     IOLockLock(managerLock);
-    // Re-check for race with another thread creating for the same display.
     for (size_t i = 0; i < kMaxDisplays; ++i) {
-        if (contexts[i] && contexts[i]->active && contexts[i]->display == display) {
+        if (contexts[i] && contexts[i]->active && contexts[i]->displayKey == display) {
             result = contexts[i];
-            result->refCount++;
             break;
         }
     }
     if (!result) {
+        // Re-check for an idle reusable slot first.
         for (size_t i = 0; i < kMaxDisplays; ++i) {
-            if (!contexts[i]) {
-                ctx->refCount = 2; // 1 for table + 1 for caller
-                contexts[i] = ctx;
-                result = ctx;
+            if (contexts[i] && !contexts[i]->active && contexts[i]->inFlight == 0) {
+                result = contexts[i];
                 break;
             }
+        }
+        if (!result && fresh) {
+            for (size_t i = 0; i < kMaxDisplays; ++i) {
+                if (!contexts[i]) {
+                    contexts[i] = fresh;
+                    result = fresh;
+                    fresh = nullptr;
+                    break;
+                }
+            }
+        }
+        if (result) {
+            result->active = true;
+            result->generation++;
+            result->displayKey = display;
+            result->display = display;
+            result->display->retain();
+            // Reserve an in-flight lease while initializing state so no concurrent
+            // termination/reuse races with resetContextState.
+            result->inFlight++;
+            needInit = true;
         }
     }
     IOLockUnlock(managerLock);
 
-    if (result != ctx) {
-        destroyContext(ctx);
+    if (fresh) {
+        thread_call_free(fresh->writeCall);
+        thread_call_free(fresh->primeCall);
+        thread_call_free(fresh->audioWriteCall);
+        IOLockFree(fresh->diagLock);
+        IOLockFree(fresh->stateLock);
+        IOLockFree(fresh->ddcLock);
+        IOFree(fresh, sizeof(DisplayContext));
+    }
+
+    if (needInit) {
+        resetContextState(result, display, fp);
+        refreshFrameIdentityFromDisplay(result, display);
+        releaseContextLease(result, nullptr);
     }
     return result;
 }
 
-void removeContextByDisplay(IOService *display) {
+void resetAudioControls(DisplayContext *ctx);
+void diagAppend(DisplayContext *ctx, IOService *targetNode, const char *text);
+
+void deactivateContextByDisplay(IOService *display) {
     if (!display || !managerLock) return;
-    DisplayContext *removed = nullptr;
+    DisplayContext *ctx = nullptr;
+    IOService *oldDisplay = nullptr;
+
     IOLockLock(managerLock);
     for (size_t i = 0; i < kMaxDisplays; ++i) {
-        if (contexts[i] && contexts[i]->display == display) {
-            removed = contexts[i];
-            removed->active = false;
-            contexts[i] = nullptr;
+        if (contexts[i] && contexts[i]->active && contexts[i]->displayKey == display) {
+            ctx = contexts[i];
+            ctx->active = false;
+            ctx->generation++;
+            ctx->displayKey = nullptr;
+            oldDisplay = ctx->display;
+            ctx->display = nullptr;
             break;
         }
     }
     IOLockUnlock(managerLock);
-    if (!removed) return;
+    if (!ctx) return;
 
-    // Cancel pending queued workers; each cancelled call drops its queued ref.
-    if (removed->writeCall && thread_call_cancel(removed->writeCall)) releaseContext(removed);
-    if (removed->primeCall && thread_call_cancel(removed->primeCall)) releaseContext(removed);
-    if (removed->audioWriteCall && thread_call_cancel(removed->audioWriteCall)) releaseContext(removed);
+    if (ctx->writeCall) thread_call_cancel(ctx->writeCall);
+    if (ctx->primeCall) thread_call_cancel(ctx->primeCall);
+    if (ctx->audioWriteCall) thread_call_cancel(ctx->audioWriteCall);
 
-    // Drop the table's ownership reference.
-    releaseContext(removed);
+    IOLockLock(ctx->ddcLock);
+    if (ctx->iface) { ctx->iface->release(); ctx->iface = nullptr; }
+    if (ctx->frame) { ctx->frame->release(); ctx->frame = nullptr; }
+    ctx->ifaceVerified = false;
+    IOLockUnlock(ctx->ddcLock);
+
+    resetAudioControls(ctx);
+    if (oldDisplay) oldDisplay->release();
 }
 
 size_t snapshotActiveContexts(DisplayContext **out, size_t maxOut) {
@@ -476,7 +583,6 @@ size_t snapshotActiveContexts(DisplayContext **out, size_t maxOut) {
     IOLockLock(managerLock);
     for (size_t i = 0; i < kMaxDisplays && count < maxOut; ++i) {
         if (contexts[i] && contexts[i]->active) {
-            contexts[i]->refCount++;
             out[count++] = contexts[i];
         }
     }
@@ -492,10 +598,8 @@ void discoverExternalDisplays() {
     if (!iterator) return;
     while (auto *object = iterator->getNextObject()) {
         auto *service = OSDynamicCast(IOService, object);
-        if (isExternalDisplay(service)) {
-            if (DisplayContext *ctx = findOrCreateContext(service)) {
-                releaseContext(ctx);
-            }
+        if (service && !service->isInactive()) {
+            (void)findOrCreateContext(service);
         }
     }
     iterator->release();
@@ -545,13 +649,14 @@ bool ddcReadSplitOnIfaceLocked(IOService *frame, IOService *iface, uint8_t code,
     sendReq.sendBytes = sizeof(send);
 
     IOReturn status1 = kIOReturnError;
-    UInt64 t0 = nowNs();
+    unsigned lockUs1 = 0;
     {
         FrameGuard guard(frame);
         if (!guard.valid()) { outStage = 7; return false; }
+        const UInt64 t0 = nowNs();
         status1 = startIO(iface, &sendReq);
+        lockUs1 = static_cast<unsigned>((nowNs() - t0) / 1000ULL);
     }
-    unsigned lockUs1 = static_cast<unsigned>((nowNs() - t0) / 1000ULL);
     outMaxLockUs = lockUs1;
     outStatus = status1;
     outReplyBytes = 0;
@@ -578,13 +683,14 @@ bool ddcReadSplitOnIfaceLocked(IOService *frame, IOService *iface, uint8_t code,
     recvReq.minReplyDelay = 0;
 
     IOReturn status2 = kIOReturnError;
-    UInt64 t2 = nowNs();
+    unsigned lockUs2 = 0;
     {
         FrameGuard guard(frame);
         if (!guard.valid()) { outStage = 7; return false; }
+        const UInt64 t2 = nowNs();
         status2 = startIO(iface, &recvReq);
+        lockUs2 = static_cast<unsigned>((nowNs() - t2) / 1000ULL);
     }
-    unsigned lockUs2 = static_cast<unsigned>((nowNs() - t2) / 1000ULL);
     if (lockUs2 > outMaxLockUs) outMaxLockUs = lockUs2;
     outStatus = status2;
     outReplyBytes = recvReq.replyBytes;
@@ -625,13 +731,13 @@ bool ddcReadCombinedOnIfaceLocked(IOService *frame, IOService *iface, uint8_t co
     clock_interval_to_absolutetime_interval(40, 1000000, &request.minReplyDelay);
 
     IOReturn status = kIOReturnError;
-    UInt64 t0 = nowNs();
     {
         FrameGuard guard(frame);
         if (!guard.valid()) { outStage = 7; return false; }
+        const UInt64 t0 = nowNs();
         status = startIO(iface, &request);
+        outLockUs = static_cast<unsigned>((nowNs() - t0) / 1000ULL);
     }
-    outLockUs = static_cast<unsigned>((nowNs() - t0) / 1000ULL);
     outStatus = status;
     outReplyBytes = request.replyBytes;
 
@@ -646,37 +752,35 @@ bool ddcReadCombinedOnIfaceLocked(IOService *frame, IOService *iface, uint8_t co
     return true;
 }
 
+// Only fall back to the 46ms combined transaction when startIO explicitly reports
+// kIOReturnUnsupported for split transactions; transient decode/NACK errors fail fast.
 bool ddcReadOnIfaceLocked(DisplayContext *ctx, IOService *frame, IOService *iface, uint8_t code,
                           uint16_t &current, uint16_t &maximum,
                           unsigned &stage, IOReturn &status, unsigned &replyBytes,
                           unsigned &lockUs, ReadMode &mode) {
-    bool ok = false;
-    bool tryFallback = ctx->splitReadDisabled;
     if (!ctx->splitReadDisabled) {
         bool unsupported = false;
-        ok = ddcReadSplitOnIfaceLocked(frame, iface, code, current, maximum,
-                                       stage, status, replyBytes, lockUs, unsupported);
-        if (ok) {
+        if (ddcReadSplitOnIfaceLocked(frame, iface, code, current, maximum,
+                                      stage, status, replyBytes, lockUs, unsupported)) {
             mode = ReadMode::Split;
-        } else {
-            if (unsupported) ctx->splitReadDisabled = true;
-            tryFallback = true;
-            IOSleep(45);
+            return true;
         }
+        if (!unsupported) return false;
+        ctx->splitReadDisabled = true;
+        IOSleep(45);
     }
-    if (!ok && tryFallback) {
-        ok = ddcReadCombinedOnIfaceLocked(frame, iface, code, current, maximum,
-                                          stage, status, replyBytes, lockUs);
-        if (ok) mode = ReadMode::Fallback;
+    if (ddcReadCombinedOnIfaceLocked(frame, iface, code, current, maximum,
+                                     stage, status, replyBytes, lockUs)) {
+        mode = ReadMode::Fallback;
+        return true;
     }
-    return ok;
+    return false;
 }
 
-// Caller must hold ctx->ddcLock.
-// Supports multiple IOFramebufferI2CInterface children under a single IOFramebuffer:
-// if >1 interface exists, probes each candidate until one answers DDC/CI.
-bool refreshEndpointLocked(DisplayContext *ctx, uint8_t probeVcp = 0x10) {
-    if (!ctx || !ctx->display || ctx->display->isInactive()) return false;
+// Caller must hold ctx->ddcLock and pass a retained active display.
+// Rate-limits multi-bus probing to once per 30s so slider drags never re-probe all buses.
+bool refreshEndpointLocked(DisplayContext *ctx, IOService *display, uint8_t probeVcp = 0x10) {
+    if (!ctx || !display || display->isInactive()) return false;
     if (ctx->frame && !ctx->frame->isInactive() && ctx->iface && !ctx->iface->isInactive() && ctx->ifaceVerified) {
         return true;
     }
@@ -685,8 +789,9 @@ bool refreshEndpointLocked(DisplayContext *ctx, uint8_t probeVcp = 0x10) {
         if (ctx->iface) { ctx->iface->release(); ctx->iface = nullptr; }
         if (ctx->frame) { ctx->frame->release(); ctx->frame = nullptr; }
         ctx->ifaceVerified = false;
+        ctx->lastBusProbeNs = 0;
 
-        IORegistryEntry *connection = ctx->display->copyParentEntry(gIOServicePlane);
+        IORegistryEntry *connection = display->copyParentEntry(gIOServicePlane);
         if (!connection || !hasClass(connection, "IODisplayConnect")) {
             if (connection) connection->release();
             return false;
@@ -703,7 +808,14 @@ bool refreshEndpointLocked(DisplayContext *ctx, uint8_t probeVcp = 0x10) {
         populateFrameIdentity(ctx, frameSvc);
     }
 
-    if (ctx->iface && !ctx->iface->isInactive() && ctx->ifaceVerified) return true;
+    const UInt64 ns = nowNs();
+    if (ctx->iface && !ctx->iface->isInactive()) {
+        if (ctx->ifaceVerified) return true;
+        if (ctx->lastBusProbeNs && ns > ctx->lastBusProbeNs &&
+            ns - ctx->lastBusProbeNs < 30000000000ULL) {
+            return true;
+        }
+    }
 
     constexpr size_t kMaxI2C = 8;
     IOService *candidates[kMaxI2C] = {};
@@ -727,6 +839,7 @@ bool refreshEndpointLocked(DisplayContext *ctx, uint8_t probeVcp = 0x10) {
         chosen->retain();
         verified = true;
     } else if (startIO && fbLock && fbUnlock) {
+        ctx->lastBusProbeNs = ns;
         for (size_t i = 0; i < count; ++i) {
             uint16_t cur = 0, maxVal = 0;
             unsigned st = 0, rb = 0, us = 0;
@@ -757,8 +870,8 @@ bool refreshEndpointLocked(DisplayContext *ctx, uint8_t probeVcp = 0x10) {
     return true;
 }
 
-bool ddcRead(DisplayContext *ctx, uint8_t code, uint16_t &current, uint16_t &maximum) {
-    if (!ctx || !startIO || !fbLock || !fbUnlock || !ctx->ddcLock) {
+bool ddcRead(DisplayContext *ctx, IOService *display, uint8_t code, uint16_t &current, uint16_t &maximum) {
+    if (!ctx || !display || !startIO || !fbLock || !fbUnlock || !ctx->ddcLock) {
         recordDdcDiag(ctx, 1, kIOReturnNotReady, 0, 0, ReadMode::None);
         return false;
     }
@@ -770,7 +883,7 @@ bool ddcRead(DisplayContext *ctx, uint8_t code, uint16_t &current, uint16_t &max
     unsigned lockUs = 0;
     ReadMode mode = ReadMode::None;
 
-    if (refreshEndpointLocked(ctx, code)) {
+    if (refreshEndpointLocked(ctx, display, code)) {
         ok = ddcReadOnIfaceLocked(ctx, ctx->frame, ctx->iface, code, current, maximum,
                                   stage, status, replyBytes, lockUs, mode);
         if (ok) ctx->ifaceVerified = true;
@@ -782,11 +895,11 @@ bool ddcRead(DisplayContext *ctx, uint8_t code, uint16_t &current, uint16_t &max
     return ok;
 }
 
-bool ddcWrite(DisplayContext *ctx, uint8_t code, uint16_t value) {
-    if (!ctx || !startIO || !fbLock || !fbUnlock || !ctx->ddcLock) return false;
+bool ddcWrite(DisplayContext *ctx, IOService *display, uint8_t code, uint16_t value) {
+    if (!ctx || !display || !startIO || !fbLock || !fbUnlock || !ctx->ddcLock) return false;
     IOLockLock(ctx->ddcLock);
     bool ok = false;
-    if (refreshEndpointLocked(ctx, code)) {
+    if (refreshEndpointLocked(ctx, display, code)) {
         uint8_t packet[7];
         dhddc::setPacket(code, value, packet);
         IOI2CRequest request = {};
@@ -799,6 +912,7 @@ bool ddcWrite(DisplayContext *ctx, uint8_t code, uint16_t value) {
         if (guard.valid()) {
             IOReturn status = startIO(ctx->iface, &request);
             ok = status == kIOReturnSuccess && request.result == kIOReturnSuccess;
+            if (ok) ctx->ifaceVerified = true;
         }
     }
     IOLockUnlock(ctx->ddcLock);
@@ -843,7 +957,7 @@ void publishEDMMarker(IOService *display) {
 }
 
 bool publishBrightness(DisplayContext *ctx, IOService *display, unsigned value) {
-    if (!ctx || !display || !canManageBrightness(display)) return false;
+    if (!ctx || !canManageBrightnessForKnownDisplay(display)) return false;
     if (value > 100) value = 100;
     OSObject *property = display->copyProperty("IODisplayParameters");
     auto *old = OSDynamicCast(OSDictionary, property);
@@ -906,29 +1020,46 @@ bool hasOwnedBrightness(IOService *display) {
     return ours;
 }
 
+// Sliding-window diagnostic log: keeps the most recent 1023 bytes so hotplug and
+// re-read events are never lost even in long-running sessions.
 void diagAppend(DisplayContext *ctx, IOService *targetNode, const char *text) {
     if (!trace || !ctx || !text || !ctx->diagLock) return;
+    const size_t cap = sizeof(ctx->diagLog) - 1;
+    size_t addLen = strlen(text);
+    if (addLen == 0) return;
+    if (addLen > cap) {
+        text += (addLen - cap);
+        addLen = cap;
+    }
+
     char snapshot[sizeof(ctx->diagLog)];
     IOLockLock(ctx->diagLock);
-    for (const char *p = text; *p && ctx->diagLogLen + 1 < sizeof(ctx->diagLog); ++p) {
-        ctx->diagLog[ctx->diagLogLen++] = *p;
+    if (ctx->diagLogLen + addLen > cap) {
+        const size_t overflow = (ctx->diagLogLen + addLen) - cap;
+        if (overflow < ctx->diagLogLen) {
+            memmove(ctx->diagLog, ctx->diagLog + overflow, ctx->diagLogLen - overflow);
+            ctx->diagLogLen -= static_cast<unsigned>(overflow);
+        } else {
+            ctx->diagLogLen = 0;
+        }
     }
+    memcpy(ctx->diagLog + ctx->diagLogLen, text, addLen);
+    ctx->diagLogLen += static_cast<unsigned>(addLen);
     ctx->diagLog[ctx->diagLogLen] = 0;
     memcpy(snapshot, ctx->diagLog, ctx->diagLogLen + 1);
     IOLockUnlock(ctx->diagLock);
 
-    IOService *node = targetNode ? targetNode : ctx->display;
-    if (!node || node->isInactive()) return;
+    if (!targetNode || targetNode->isInactive()) return;
     OSString *log = OSString::withCString(snapshot);
     if (!log) return;
-    IORegistryEntry *parent = node->copyParentEntry(gIOServicePlane);
+    IORegistryEntry *parent = targetNode->copyParentEntry(gIOServicePlane);
     if (parent) { parent->setProperty("DisplayHelperDiagLog", log); parent->release(); }
-    else node->setProperty("DisplayHelperDiagLog", log);
+    else targetNode->setProperty("DisplayHelperDiagLog", log);
     log->release();
 }
 
-void publishPrimeDiag(DisplayContext *ctx) {
-    if (!trace || !ctx || !ctx->display || ctx->display->isInactive() || !ctx->stateLock) return;
+void publishPrimeDiag(DisplayContext *ctx, IOService *display) {
+    if (!trace || !ctx || !display || display->isInactive() || !ctx->stateLock) return;
     IOLockLock(ctx->stateLock);
     const unsigned stage = ctx->ddcStage;
     const IOReturn status = ctx->ddcStatus;
@@ -938,8 +1069,8 @@ void publishPrimeDiag(DisplayContext *ctx) {
     const ReadMode mode = ctx->ddcReadMode;
     IOLockUnlock(ctx->stateLock);
 
-    IORegistryEntry *parent = ctx->display->copyParentEntry(gIOServicePlane);
-    IORegistryEntry *target = parent ? parent : ctx->display;
+    IORegistryEntry *parent = display->copyParentEntry(gIOServicePlane);
+    IORegistryEntry *target = parent ? parent : display;
     if (OSNumber *n = OSNumber::withNumber(stage, 32)) { target->setProperty("DisplayHelperDdcStage", n); n->release(); }
     if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned>(status), 32)) { target->setProperty("DisplayHelperDdcStatus", n); n->release(); }
     if (OSNumber *n = OSNumber::withNumber(bytes, 32)) { target->setProperty("DisplayHelperDdcReplyBytes", n); n->release(); }
@@ -952,27 +1083,46 @@ void publishPrimeDiag(DisplayContext *ctx) {
 
 void brightnessWorker(thread_call_param_t param0, thread_call_param_t) {
     auto *ctx = static_cast<DisplayContext *>(param0);
-    if (!ctx) return;
+    IOService *display = nullptr;
+    uint32_t gen = 0;
+    if (!acquireContextLease(ctx, display, gen)) return;
 
     IOLockLock(ctx->stateLock);
     ctx->brightnessBusy = true;
     const bool haveRequest = ctx->pendingBrightnessValid;
     const unsigned requested = ctx->pendingBrightness;
     const unsigned maxRaw = ctx->brightnessMax;
+    const bool hadValid = ctx->brightnessValueValid;
+    const unsigned prevVal = ctx->lastBrightness;
     ctx->pendingBrightnessValid = false;
     IOLockUnlock(ctx->stateLock);
 
-    if (haveRequest && ctx->display && !ctx->display->isInactive()) {
-        const unsigned target = dhddc::rawFromPercent(requested, maxRaw);
-        const bool wrote = ddcWrite(ctx, 0x10, static_cast<uint16_t>(target));
-        if (trace) {
-            char line[64];
-            snprintf(line, sizeof(line), "W req=%u raw=%u ok=%d; ", requested, target, wrote ? 1 : 0);
-            diagAppend(ctx, ctx->display, line);
-        }
-        if (wrote) {
-            if (!updateBrightnessValue(ctx, ctx->display, requested)) {
-                publishBrightness(ctx, ctx->display, requested);
+    if (haveRequest) {
+        // Ignore redundant echoes (e.g. CoreBrightness re-sending the initial value
+        // on login) so they neither clobber a freshly switched HDR profile nor cancel
+        // the debounced post-mode-change hardware re-read.
+        if (hadValid && requested == prevVal && hasOwnedBrightness(display)) {
+            if (trace) {
+                char line[48];
+                snprintf(line, sizeof(line), "[%us]Wecho=%u; ",
+                         static_cast<unsigned>(nowNs() / 1000000000ULL), requested);
+                diagAppend(ctx, display, line);
+            }
+        } else {
+            const unsigned target = dhddc::rawFromPercent(requested, maxRaw);
+            const bool wrote = ddcWrite(ctx, display, 0x10, static_cast<uint16_t>(target));
+            if (wrote) {
+                IOLockLock(ctx->stateLock);
+                ctx->lastUserWriteNs = nowNs();
+                IOLockUnlock(ctx->stateLock);
+                if (!updateBrightnessValue(ctx, display, requested)) {
+                    publishBrightness(ctx, display, requested);
+                }
+            } else if (trace) {
+                char line[64];
+                snprintf(line, sizeof(line), "[%us]Wfail=%u; ",
+                         static_cast<unsigned>(nowNs() / 1000000000ULL), requested);
+                diagAppend(ctx, display, line);
             }
         }
     }
@@ -986,7 +1136,7 @@ void brightnessWorker(thread_call_param_t param0, thread_call_param_t) {
         IOSleep(45);
         scheduleContextCall(ctx, ctx->writeCall);
     }
-    releaseContext(ctx);
+    releaseContextLease(ctx, display);
 }
 
 void queueBrightness(DisplayContext *ctx, unsigned value) {
@@ -1011,12 +1161,11 @@ bool readRateAllowed(DisplayContext *ctx, UInt64 intervalNs) {
     return allowed;
 }
 
-bool attachReadAllowed(DisplayContext *ctx) {
+bool modeReadCooldownPassed(DisplayContext *ctx) {
     const UInt64 ns = nowNs();
     IOLockLock(ctx->stateLock);
     const bool allowed = !ctx->lastAttachReadNs ||
-                         (ns > ctx->lastAttachReadNs && ns - ctx->lastAttachReadNs > 30000000000ULL);
-    if (allowed) ctx->lastAttachReadNs = ns;
+                         (ns > ctx->lastAttachReadNs && ns - ctx->lastAttachReadNs >= 5000000000ULL);
     IOLockUnlock(ctx->stateLock);
     return allowed;
 }
@@ -1043,27 +1192,48 @@ void publishDoUpdateCount(DisplayContext *ctx, IOService *display, unsigned coun
 
 void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
     auto *ctx = static_cast<DisplayContext *>(param0);
-    if (!ctx) return;
+    IOService *display = nullptr;
+    uint32_t gen = 0;
+    if (!acquireContextLease(ctx, display, gen)) return;
 
     IOLockLock(ctx->stateLock);
     const bool forced = ctx->primeForce;
     ctx->primeForce = false;
     const bool valValid = ctx->brightnessValueValid;
     const bool alreadyRead = ctx->hardwareReadOk;
+    const unsigned prevBrightness = ctx->lastBrightness;
+    const UInt64 lastWrite = ctx->lastUserWriteNs;
     IOLockUnlock(ctx->stateLock);
 
     if (trace) {
         char line[64];
-        snprintf(line, sizeof(line), "P valid=%d forced=%d; ", valValid ? 1 : 0, forced ? 1 : 0);
-        diagAppend(ctx, ctx->display, line);
+        snprintf(line, sizeof(line), "[%us]P v=%d f=%d; ",
+                 static_cast<unsigned>(nowNs() / 1000000000ULL),
+                 valValid ? 1 : 0, forced ? 1 : 0);
+        diagAppend(ctx, display, line);
     }
-    if ((alreadyRead && !forced) || !ctx->display || !canManageBrightness(ctx->display)) {
-        releaseContext(ctx);
+    if ((alreadyRead && !forced) || !canManageBrightnessForKnownDisplay(display)) {
+        releaseContextLease(ctx, display);
         return;
+    }
+    // If the user just dragged the slider while a debounced mode-change read was
+    // pending, don't clobber the user's fresh brightness write.
+    if (forced && alreadyRead && lastWrite) {
+        const UInt64 ns = nowNs();
+        if (ns > lastWrite && ns - lastWrite < 2000000000ULL) {
+            if (trace) {
+                char line[48];
+                snprintf(line, sizeof(line), "[%us]PskipW; ",
+                         static_cast<unsigned>(nowNs() / 1000000000ULL));
+                diagAppend(ctx, display, line);
+            }
+            releaseContextLease(ctx, display);
+            return;
+        }
     }
 
     uint16_t current = 0, maximum = 0;
-    const bool readOk = ddcRead(ctx, 0x10, current, maximum) && maximum;
+    const bool readOk = ddcRead(ctx, display, 0x10, current, maximum) && maximum;
 
     if (trace) {
         IOLockLock(ctx->stateLock);
@@ -1074,55 +1244,71 @@ void primeBrightnessWorker(thread_call_param_t param0, thread_call_param_t) {
         const unsigned md = static_cast<unsigned>(ctx->ddcReadMode);
         IOLockUnlock(ctx->stateLock);
         char line[128];
-        snprintf(line, sizeof(line), "R ok=%d md=%u us=%u st=%u rc=0x%x rb=%u cur=%u max=%u; ",
+        snprintf(line, sizeof(line), "[%us]R ok=%d md=%u us=%u st=%u rc=0x%x rb=%u cur=%u max=%u; ",
+                 static_cast<unsigned>(nowNs() / 1000000000ULL),
                  readOk ? 1 : 0, md, us, st, statusU, rb,
                  static_cast<unsigned>(current), static_cast<unsigned>(maximum));
-        diagAppend(ctx, ctx->display, line);
+        diagAppend(ctx, display, line);
     }
 
     if (readOk) {
+        const unsigned pct = dhddc::percent(current, maximum);
         IOLockLock(ctx->stateLock);
         ctx->brightnessMax = maximum;
         ctx->hardwareReadOk = true;
         ctx->brightnessValueValid = true;
+        if (forced) ctx->lastAttachReadNs = nowNs();
         IOLockUnlock(ctx->stateLock);
-        publishBrightness(ctx, ctx->display, dhddc::percent(current, maximum));
-        publishPrimeDiag(ctx);
-        releaseContext(ctx);
+        // Update OSNumber in-place (falling back to publishBrightness on first attach)
+        // so CoreBrightness refreshes live slider values after SDR<->HDR or wake changes.
+        if (!hasOwnedBrightness(display) || !valValid || prevBrightness != pct) {
+            updateBrightnessValue(ctx, display, pct);
+        }
+        publishPrimeDiag(ctx, display);
+        releaseContextLease(ctx, display);
         return;
     }
 
-    publishPrimeDiag(ctx);
+    publishPrimeDiag(ctx, display);
 
     bool retry = false;
+    uint64_t retryDelayMs = 5000;
     unsigned fallbackVal = 50;
     bool hadValue = false;
     IOLockLock(ctx->stateLock);
-    if (!ctx->hardwareReadOk && ++ctx->primeAttempts < 6) retry = true;
+    if (!ctx->hardwareReadOk && ++ctx->primeAttempts < 6) {
+        retry = true;
+        retryDelayMs = 5000;
+    } else if (forced && ++ctx->primeAttempts < 3) {
+        // Slower monitors may still be switching SDR<->HDR profiles at 2.5s;
+        // retry up to 2 more times (at +2s, +4s) and stop immediately on success.
+        ctx->primeForce = true;
+        retry = true;
+        retryDelayMs = 2000;
+    }
     hadValue = ctx->brightnessValueValid;
     fallbackVal = ctx->brightnessValueValid ? ctx->lastBrightness : 50;
     IOLockUnlock(ctx->stateLock);
 
     if (retry) {
-        scheduleContextCall(ctx, ctx->primeCall, 5000);
-        releaseContext(ctx);
+        scheduleContextCall(ctx, ctx->primeCall, retryDelayMs);
+        releaseContextLease(ctx, display);
         return;
     }
-    // Only publish a fallback slider if this display previously proved DDC capability
-    // (avoid polluting non-DDC devices such as capture cards).
     if (hadValue) {
-        publishBrightness(ctx, ctx->display, fallbackVal);
+        publishBrightness(ctx, display, fallbackVal);
     } else if (trace) {
-        diagAppend(ctx, ctx->display, "G giveup; ");
+        diagAppend(ctx, display, "G giveup; ");
     }
-    releaseContext(ctx);
+    releaseContextLease(ctx, display);
 }
 
 bool updateHook(IOService *self) {
     bool result = origUpdate ? origUpdate(self) : false;
-    if (!canManageBrightness(self)) return result;
+    if (!brightnessEnabled || !self || self->isInactive()) return result;
     DisplayContext *ctx = findOrCreateContext(self);
     if (!ctx) return result;
+    if (hasForeignBrightness(self)) return result;
 
     if (trace) {
         IOLockLock(ctx->stateLock);
@@ -1143,20 +1329,27 @@ bool updateHook(IOService *self) {
             IOLockUnlock(ctx->stateLock);
             scheduleContextCall(ctx, ctx->primeCall);
         }
-        releaseContext(ctx);
         return result;
     }
     if (!hasOwnedBrightness(self)) {
         publishBrightness(ctx, self, fallbackVal);
-        if (attachReadAllowed(ctx)) {
-            IOLockLock(ctx->stateLock);
-            ctx->primeAttempts = 0;
-            ctx->primeForce = true;
-            IOLockUnlock(ctx->stateLock);
-            scheduleContextCall(ctx, ctx->primeCall);
-        }
     }
-    releaseContext(ctx);
+    // doUpdate fires on display mode / SDR<->HDR transitions and wake.
+    // Debounce 2.5s after the last doUpdate (with 5s post-read cooldown) so the
+    // monitor finishes switching profiles (e.g. SDR 40 -> HDR 70) before we re-read.
+    if (modeReadCooldownPassed(ctx)) {
+        if (trace) {
+            char line[48];
+            snprintf(line, sizeof(line), "[%us]U; ",
+                     static_cast<unsigned>(nowNs() / 1000000000ULL));
+            diagAppend(ctx, self, line);
+        }
+        IOLockLock(ctx->stateLock);
+        ctx->primeAttempts = 0;
+        ctx->primeForce = true;
+        IOLockUnlock(ctx->stateLock);
+        scheduleContextCall(ctx, ctx->primeCall, 2500);
+    }
     return result;
 }
 
@@ -1171,7 +1364,6 @@ bool integerSetHook(IOService *self, OSDictionary *parameters, const OSSymbol *k
     if (!ours) return origIntSet ? origIntSet(self, parameters, key, value) : false;
     if (DisplayContext *ctx = findOrCreateContext(self)) {
         queueBrightness(ctx, value);
-        releaseContext(ctx);
     }
     return true;
 }
@@ -1196,7 +1388,6 @@ IOReturn propsHook(IOService *self, OSObject *properties) {
             if (number) {
                 if (DisplayContext *ctx = findOrCreateContext(self)) {
                     queueBrightness(ctx, number->unsigned32BitValue());
-                    releaseContext(ctx);
                 }
             }
             return kIOReturnSuccess;
@@ -1210,13 +1401,17 @@ void primeAllDisplays() {
     DisplayContext *snap[kMaxDisplays] = {};
     const size_t n = snapshotActiveContexts(snap, kMaxDisplays);
     for (size_t i = 0; i < n; ++i) {
-        if (canManageBrightness(snap[i]->display)) {
-            IOLockLock(snap[i]->stateLock);
-            snap[i]->primeAttempts = 0;
-            IOLockUnlock(snap[i]->stateLock);
-            scheduleContextCall(snap[i], snap[i]->primeCall);
+        IOService *display = nullptr;
+        uint32_t gen = 0;
+        if (acquireContextLease(snap[i], display, gen)) {
+            if (canManageBrightnessForKnownDisplay(display)) {
+                IOLockLock(snap[i]->stateLock);
+                snap[i]->primeAttempts = 0;
+                IOLockUnlock(snap[i]->stateLock);
+                scheduleContextCall(snap[i], snap[i]->primeCall);
+            }
+            releaseContextLease(snap[i], display);
         }
-        releaseContext(snap[i]);
     }
 }
 
@@ -1264,12 +1459,12 @@ void audioCacheWrite(DisplayContext *ctx, unsigned volume, bool mute) {
     IOLockUnlock(ctx->stateLock);
 }
 
-bool primeAudioState(DisplayContext *ctx) {
-    if (!audioEnabled || !ctx) return false;
+bool primeAudioState(DisplayContext *ctx, IOService *display) {
+    if (!audioEnabled || !ctx || !display) return false;
     uint16_t volume = 0, volumeMax = 0, mute = 0, muteMax = 0;
-    if (!ddcRead(ctx, 0x62, volume, volumeMax) || !volumeMax) return false;
+    if (!ddcRead(ctx, display, 0x62, volume, volumeMax) || !volumeMax) return false;
     IOSleep(45);
-    const bool muteReadOk = ddcRead(ctx, 0x8D, mute, muteMax);
+    const bool muteReadOk = ddcRead(ctx, display, 0x8D, mute, muteMax);
     const dhddc::MuteMode mode = dhddc::detectMuteMode(muteReadOk, muteMax);
     const bool muted = mode == dhddc::MuteMode::VolumeFallback
                            ? (volume == 0)
@@ -1286,7 +1481,9 @@ bool primeAudioState(DisplayContext *ctx) {
 
 void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
     auto *ctx = static_cast<DisplayContext *>(param0);
-    if (!ctx) return;
+    IOService *display = nullptr;
+    uint32_t gen = 0;
+    if (!acquireContextLease(ctx, display, gen)) return;
 
     IOLockLock(ctx->stateLock);
     ctx->audioBusy = true;
@@ -1299,18 +1496,16 @@ void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
     const unsigned maxRaw = ctx->audioMax;
     const dhddc::MuteMode mode = ctx->audioMuteMode;
     const unsigned prevVolume = ctx->cacheValid ? ctx->cachedVolume : 50;
+    const bool prevMute = ctx->cacheValid ? ctx->cachedMute : false;
     IOLockUnlock(ctx->stateLock);
 
     bool wroteVolume = false;
     if (volumeValid) {
-        wroteVolume = ddcWrite(ctx, 0x62, static_cast<uint16_t>(dhddc::rawFromPercent(volume, maxRaw)));
+        // Keep volume (0x62) and mute (0x8D) decoupled 1:1 with CoreAudio's two
+        // independent controls so hardware mute never diverges from OS mute toggle.
+        wroteVolume = ddcWrite(ctx, display, 0x62, static_cast<uint16_t>(dhddc::rawFromPercent(volume, maxRaw)));
         if (wroteVolume) {
-            const bool muted = (volume == 0);
-            if (mode == dhddc::MuteMode::Binary01 || mode == dhddc::MuteMode::Mccs12) {
-                IOSleep(45);
-                ddcWrite(ctx, 0x8D, dhddc::encodeMuteRaw(mode, muted));
-            }
-            audioCacheWrite(ctx, volume, muted);
+            audioCacheWrite(ctx, volume, prevMute);
         }
     }
 
@@ -1318,12 +1513,12 @@ void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
         if (volumeValid) IOSleep(45);
         const unsigned baseVolume = volumeValid ? volume : prevVolume;
         if (mode == dhddc::MuteMode::Binary01 || mode == dhddc::MuteMode::Mccs12) {
-            if (ddcWrite(ctx, 0x8D, dhddc::encodeMuteRaw(mode, mute))) {
+            if (ddcWrite(ctx, display, 0x8D, dhddc::encodeMuteRaw(mode, mute))) {
                 audioCacheWrite(ctx, baseVolume, mute);
             }
         } else {
             const unsigned targetPercent = mute ? 0 : baseVolume;
-            if (ddcWrite(ctx, 0x62, static_cast<uint16_t>(dhddc::rawFromPercent(targetPercent, maxRaw)))) {
+            if (ddcWrite(ctx, display, 0x62, static_cast<uint16_t>(dhddc::rawFromPercent(targetPercent, maxRaw)))) {
                 audioCacheWrite(ctx, baseVolume, mute);
             }
         }
@@ -1338,7 +1533,7 @@ void audioWriteWorker(thread_call_param_t param0, thread_call_param_t) {
         IOSleep(45);
         scheduleContextCall(ctx, ctx->audioWriteCall);
     }
-    releaseContext(ctx);
+    releaseContextLease(ctx, display);
 }
 
 void queueAudioVolume(DisplayContext *ctx, unsigned value) {
@@ -1502,12 +1697,12 @@ dhtopo::AudioEngineIdentity readAudioEngineIdentity(IOService *engine) {
     return id;
 }
 
-bool installAudioControls(DisplayContext *ctx, IOService *service, dhtopo::MatchTier tier) {
-    if (!audioEnabled || !ctx || !isDisplayAudioEngine(service)) return false;
+bool installAudioControls(DisplayContext *ctx, IOService *display, IOService *service, dhtopo::MatchTier tier) {
+    if (!audioEnabled || !ctx || !display || !isDisplayAudioEngine(service)) return false;
     if (service->getProperty(kAudioOwner)) return true;
     if (hasForeignAudioControl(service)) {
         setAudioDiag(service, "native-present");
-        return false;
+        return true;
     }
     if (!createVolumeControl || !createMuteControl || !addDefaultAudioControl ||
         !removeDefaultAudioControl || !setValueChangeHandler) {
@@ -1519,11 +1714,16 @@ bool installAudioControls(DisplayContext *ctx, IOService *service, dhtopo::Match
     bool mute = false, valid = false;
     audioCacheRead(ctx, volume, mute, valid);
     if (!valid) {
-        if (primeAudioState(ctx)) {
+        if (primeAudioState(ctx, display)) {
             audioCacheRead(ctx, volume, mute, valid);
         }
     }
-    if (!valid) { volume = 50; mute = false; }
+    // FR-1.4: Only inject audio controls when the display proves VCP 0x62 support.
+    // Never create a dead volume slider on displays without DDC volume capability.
+    if (!valid) {
+        setAudioDiag(service, "no-ddc-volume");
+        return false;
+    }
 
     auto *level = static_cast<IOAudioControl *>(createVolumeControl(static_cast<SInt32>(volume), 0, 100,
                                                                    -60 * 65536, 0, kIOAudioControlChannelIDAll,
@@ -1534,7 +1734,6 @@ bool installAudioControls(DisplayContext *ctx, IOService *service, dhtopo::Match
         if (DisplayContext *bound = findContextByAudioEngine(eng)) {
             unsigned requested = value < 0 ? 0 : (value > 100 ? 100 : static_cast<unsigned>(value));
             queueAudioVolume(bound, requested);
-            releaseContext(bound);
         }
         return kIOReturnSuccess;
     }, service);
@@ -1546,7 +1745,6 @@ bool installAudioControls(DisplayContext *ctx, IOService *service, dhtopo::Match
         auto *eng = OSDynamicCast(IOService, target);
         if (DisplayContext *bound = findContextByAudioEngine(eng)) {
             queueAudioMute(bound, value != 0);
-            releaseContext(bound);
         }
         return kIOReturnSuccess;
     }, service);
@@ -1591,7 +1789,7 @@ bool installAudioControls(DisplayContext *ctx, IOService *service, dhtopo::Match
         char line[80];
         snprintf(line, sizeof(line), "A vol=%u mute=%d mm=%u tier=%s; ",
                  volume, mute ? 1 : 0, muteModeVal, dhtopo::matchTierName(tier));
-        diagAppend(ctx, service, line);
+        diagAppend(ctx, display, line);
     }
     audioPushToSystem(ctx, volume, mute);
     IOLog("DisplayHelper: audio controls ready (tier=%s)\n", dhtopo::matchTierName(tier));
@@ -1610,21 +1808,35 @@ bool scanAudioEngines() {
     const size_t dispCount = snapshotActiveContexts(snap, kMaxDisplays);
     if (dispCount == 0) return false;
 
+    IOService *dispObjs[kMaxDisplays] = {};
+    uint32_t dispGens[kMaxDisplays] = {};
+    DisplayContext *leasedCtx[kMaxDisplays] = {};
     dhtopo::DisplayIdentity dispIds[kMaxDisplays];
+    size_t validDispCount = 0;
+
     for (size_t i = 0; i < dispCount; ++i) {
+        IOService *d = nullptr;
+        uint32_t g = 0;
+        if (!acquireContextLease(snap[i], d, g)) continue;
         IOLockLock(snap[i]->stateLock);
         const bool needRefresh = !snap[i]->identity.hasAudioSelector;
         IOLockUnlock(snap[i]->stateLock);
-        if (needRefresh) refreshFrameIdentityFromDisplay(snap[i]);
+        if (needRefresh) refreshFrameIdentityFromDisplay(snap[i], d);
 
         IOLockLock(snap[i]->stateLock);
-        dispIds[i] = snap[i]->identity;
+        dispIds[validDispCount] = snap[i]->identity;
         IOLockUnlock(snap[i]->stateLock);
+        leasedCtx[validDispCount] = snap[i];
+        dispObjs[validDispCount] = d;
+        dispGens[validDispCount] = g;
+        validDispCount++;
     }
+    if (validDispCount == 0) return false;
 
     constexpr size_t kMaxEngines = 16;
     IOService *engines[kMaxEngines] = {};
     size_t engCount = 0;
+    size_t eligibleEngCount = 0;
     for (const char *cls : kEngineClasses) {
         OSDictionary *matching = IOService::serviceMatching(cls);
         if (!matching) continue;
@@ -1641,6 +1853,9 @@ bool scanAudioEngines() {
             if (!dup) {
                 svc->retain();
                 engines[engCount++] = svc;
+                if (!hasForeignAudioControl(svc) || svc->getProperty(kAudioOwner)) {
+                    eligibleEngCount++;
+                }
             }
         }
         it->release();
@@ -1649,12 +1864,16 @@ bool scanAudioEngines() {
     bool allResolved = (engCount > 0);
     for (size_t e = 0; e < engCount; ++e) {
         IOService *eng = engines[e];
-        if (eng->getProperty(kAudioOwner) || hasForeignAudioControl(eng)) continue;
+        if (eng->getProperty(kAudioOwner)) continue;
+        if (hasForeignAudioControl(eng)) {
+            setAudioDiag(eng, "native-present");
+            continue;
+        }
         dhtopo::AudioEngineIdentity engId = readAudioEngineIdentity(eng);
-        dhtopo::MatchResult match = dhtopo::matchAudioEngine(engId, dispIds, dispCount, engCount);
-        if (match.displayIndex >= 0 && static_cast<size_t>(match.displayIndex) < dispCount) {
-            DisplayContext *targetCtx = snap[match.displayIndex];
-            if (!installAudioControls(targetCtx, eng, match.tier)) allResolved = false;
+        dhtopo::MatchResult match = dhtopo::matchAudioEngine(engId, dispIds, validDispCount, eligibleEngCount);
+        if (match.displayIndex >= 0 && static_cast<size_t>(match.displayIndex) < validDispCount) {
+            const size_t idx = static_cast<size_t>(match.displayIndex);
+            if (!installAudioControls(leasedCtx[idx], dispObjs[idx], eng, match.tier)) allResolved = false;
         } else if (match.tier == dhtopo::MatchTier::Ambiguous) {
             setAudioDiag(eng, "ambiguous-topology");
         } else {
@@ -1663,7 +1882,7 @@ bool scanAudioEngines() {
     }
 
     for (size_t e = 0; e < engCount; ++e) engines[e]->release();
-    for (size_t i = 0; i < dispCount; ++i) releaseContext(snap[i]);
+    for (size_t i = 0; i < validDispCount; ++i) releaseContextLease(leasedCtx[i], dispObjs[i]);
     return allResolved;
 }
 
@@ -1674,23 +1893,26 @@ bool ddcInterfaceMatched(void *, void *, IOService *service, IONotifier *) {
     DisplayContext *snap[kMaxDisplays] = {};
     const size_t n = snapshotActiveContexts(snap, kMaxDisplays);
     for (size_t i = 0; i < n; ++i) {
+        IOService *display = nullptr;
+        uint32_t gen = 0;
+        if (!acquireContextLease(snap[i], display, gen)) continue;
         IOLockLock(snap[i]->stateLock);
         const bool hwReady = snap[i]->hardwareReadOk;
         IOLockUnlock(snap[i]->stateLock);
-        if (!hwReady && canManageBrightness(snap[i]->display) && readRateAllowed(snap[i], 1000000000ULL)) {
+        if (!hwReady && canManageBrightnessForKnownDisplay(display) && readRateAllowed(snap[i], 1000000000ULL)) {
             IOLockLock(snap[i]->stateLock);
             snap[i]->primeAttempts = 0;
             IOLockUnlock(snap[i]->stateLock);
             scheduleContextCall(snap[i], snap[i]->primeCall);
         }
-        releaseContext(snap[i]);
+        releaseContextLease(snap[i], display);
     }
     return true;
 }
 
 bool displayTerminated(void *, void *, IOService *service, IONotifier *) {
     if (!service) return true;
-    removeContextByDisplay(service);
+    deactivateContextByDisplay(service);
     return true;
 }
 
@@ -1710,7 +1932,6 @@ bool audioEngineTerminated(void *, void *, IOService *service, IONotifier *) {
     if (!service) return true;
     if (DisplayContext *ctx = findContextByAudioEngine(service)) {
         resetAudioControls(ctx);
-        releaseContext(ctx);
     }
     return true;
 }
@@ -1729,17 +1950,6 @@ void audioScanWorker(thread_call_param_t, thread_call_param_t) {
         clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
         thread_call_enter_delayed(audioScanCall, deadline);
     }
-}
-
-bool audioStartHook(void *self, IOService *provider) {
-    bool ok = origEngineStart ? origEngineStart(self, provider) : false;
-    if (ok && audioScanCall && isDisplayAudioEngine(static_cast<IOService *>(self))) {
-        IOLockLock(managerLock);
-        audioScanAttempts = 0;
-        IOLockUnlock(managerLock);
-        thread_call_enter(audioScanCall);
-    }
-    return ok;
 }
 
 void ioAudioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t address, size_t size) {
@@ -1771,25 +1981,6 @@ void ioAudioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t 
     IOLockUnlock(managerLock);
     IOLog("DisplayHelper: IOAudio symbols ready\n");
     if (audioScanCall) thread_call_enter(audioScanCall);
-}
-
-void audioLoaded(void *, KernelPatcher &patcher, size_t id, mach_vm_address_t address, size_t size) {
-    if (id != audioKext.loadIndex) return;
-    mach_vm_address_t original = 0;
-    KernelPatcher::RouteRequest request = {"__ZN17AppleGFXHDAEngine5startEP9IOService", audioStartHook, original};
-    if (!patcher.routeMultiple(id, &request, 1, address, size)) {
-        IOLog("DisplayHelper: AppleGFXHDA hook failed error=%u\n", static_cast<unsigned>(patcher.getError()));
-        patcher.clearError();
-        return;
-    }
-    origEngineStart = reinterpret_cast<EngineStartFn>(original);
-    if (audioScanCall) {
-        IOLockLock(managerLock);
-        audioScanAttempts = 0;
-        IOLockUnlock(managerLock);
-        thread_call_enter(audioScanCall);
-    }
-    IOLog("DisplayHelper: AppleGFXHDA hook ready\n");
 }
 
 void releaseInitResources() {
@@ -1851,11 +2042,10 @@ void begin() {
         }
     }
 
-    auto audioError = LiluAPI::Error::NoError;
+    auto ioAudioError = LiluAPI::Error::NoError;
     if (audioEnabled) {
         audioScanCall = thread_call_allocate_with_priority(audioScanWorker, nullptr, THREAD_CALL_PRIORITY_LOW);
-        audioError = lilu.onKextLoad(&audioKext, 1, audioLoaded);
-        if (audioError == LiluAPI::Error::NoError) lilu.onKextLoad(&ioAudioKext, 1, ioAudioLoaded);
+        ioAudioError = lilu.onKextLoad(&ioAudioKext, 1, ioAudioLoaded);
 
         if (OSDictionary *engineMatch = IOService::serviceMatching("IOAudioEngine")) {
             audioMatchedNotifier = IOService::addMatchingNotification(gIOMatchedNotification, engineMatch,
@@ -1873,8 +2063,8 @@ void begin() {
             thread_call_enter_delayed(audioScanCall, deadline);
         }
     }
-    IOLog("DisplayHelper: active ig=%u audio=%u brightness=%d audioEnabled=%d\n",
-          static_cast<unsigned>(igError), static_cast<unsigned>(audioError),
+    IOLog("DisplayHelper: active ig=%u ioAudio=%u brightness=%d audioEnabled=%d\n",
+          static_cast<unsigned>(igError), static_cast<unsigned>(ioAudioError),
           brightnessEnabled ? 1 : 0, audioEnabled ? 1 : 0);
 }
 

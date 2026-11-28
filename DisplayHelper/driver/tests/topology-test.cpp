@@ -39,11 +39,11 @@ int main() {
     assert(engRv.hasPortIndex && engRv.portIndex == 0);
     assert(engRv.hasEdidTag && engRv.edidVendor == 0x4ACD && engRv.edidProduct == 0x2740 && engRv.edidSerial == 0);
 
-    // 2. Two DIFFERENT monitors (RV300 Pro Max + AOC U27N3C)
-    uint8_t aocEdid[128];
-    makeEdid(aocEdid, 0x05E3, 0x2703, 0x00001234); // AOC example EDID
-    auto aocFp = dhtopo::parseEdid(aocEdid, sizeof(aocEdid));
-    assert(aocFp.valid && aocFp.vendor == 0x05E3 && aocFp.product == 0x2703 && aocFp.serial == 0x1234);
+    // 2. Two DIFFERENT monitors (Monitor A: RV300 Pro Max + synthetic Monitor B)
+    uint8_t monBEdid[128];
+    makeEdid(monBEdid, 0x05E3, 0x2703, 0x00001234); // Synthetic second display EDID
+    auto monBFp = dhtopo::parseEdid(monBEdid, sizeof(monBEdid));
+    assert(monBFp.valid && monBFp.vendor == 0x05E3 && monBFp.product == 0x2703 && monBFp.serial == 0x1234);
 
     dhtopo::DisplayIdentity diffDisplays[2];
     diffDisplays[0].key = 100;
@@ -57,7 +57,7 @@ int main() {
     const uint8_t hdmiBytes[4] = {'h', 'd', 'B', '4'};
     assert(dhtopo::parseAudioSelectorBytes(hdmiBytes, 4, hdmiB4));
     diffDisplays[1].key = 200;
-    diffDisplays[1].edid = aocFp;
+    diffDisplays[1].edid = monBFp;
     diffDisplays[1].hasAudioSelector = true;
     diffDisplays[1].audioSelector = hdmiB4;
     diffDisplays[1].hasDependentIndex = true;
@@ -66,9 +66,9 @@ int main() {
     auto mDiff0 = dhtopo::matchAudioEngine(engRv, diffDisplays, 2, 2);
     assert(mDiff0.displayIndex == 0 && mDiff0.tier == dhtopo::MatchTier::AudioSelector);
 
-    dhtopo::AudioEngineIdentity engAocNoSelector;
-    dhtopo::parseGlobalUniqueId("AppleGFXHDAEngineOutputHDMI:30001:1:{E305-2703-00001234}", engAocNoSelector);
-    auto mDiff1 = dhtopo::matchAudioEngine(engAocNoSelector, diffDisplays, 2, 2);
+    dhtopo::AudioEngineIdentity engMonBNoSelector;
+    dhtopo::parseGlobalUniqueId("AppleGFXHDAEngineOutputHDMI:30001:1:{E305-2703-00001234}", engMonBNoSelector);
+    auto mDiff1 = dhtopo::matchAudioEngine(engMonBNoSelector, diffDisplays, 2, 2);
     assert(mDiff1.displayIndex == 1 && mDiff1.tier == dhtopo::MatchTier::EdidFingerprint);
 
     // 3. Two IDENTICAL monitors with serial == 0 (2x RV300 Pro Max!)

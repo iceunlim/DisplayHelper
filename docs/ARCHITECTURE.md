@@ -2,7 +2,7 @@
 
 ## 概览
 
-DisplayHelper 是一个纯内核态 Lilu 插件 kext，直接挂在 `IOGraphicsFamily`、`AppleGFXHDA` 和 `IOAudioFamily` 上，按 **Per-Display `DisplayContext`** 管理每台外接显示器：
+DisplayHelper 是一个纯内核态 Lilu 插件 kext，直接挂在 `IOGraphicsFamily` 和 `IOAudioFamily` 上，按 **Per-Display `DisplayContext`** 管理每台外接显示器：
 
 ```text
 系统亮度 UI (每台屏独立)
@@ -54,12 +54,12 @@ v0.2.0 起 `ddcRead` 默认执行两阶段拆分读：
 2. 无 `fbLock` 状态下等待 40ms（仅持单屏 `ddcLock` 防止并发 DDC 交错，不阻塞显示管线）。
 3. 再次持 `fbLock` 发 11 字节纯读事务（`minReplyDelay = 0`）→ 释放 `fbLock` 与 `ddcLock`（~2–3ms）。
 
-本机 5K@120Hz 实测单次持 `fbLock` 稳定在 **3.2–3.4ms**（较此前降低 14 倍）。若特定显卡驱动不支持纯读事务，自动回退单事务读并在 `-dhtrace` 的 `DisplayHelperDdcReadMode` 中标注为 `fallback`。
+本机 5K@120Hz 稳态实测单次持 `fbLock` 为 **3.2–3.5ms**（开机冷启动首读受初始化影响曾观测到 ~13ms）。仅当 `startIO` 明确返回 `kIOReturnUnsupported` 不支持纯读事务时，才回退单事务读并在 `-dhtrace` 的 `DisplayHelperDdcReadMode` 中标注为 `fallback`；普通未就绪或解码失败直接快速返回，不触发 46ms 持锁。
 
 ## 并发与生命周期模型
 
 - 严格锁序：`managerLock` → `ctx->stateLock`；绝不在持有短锁时获取 `ddcLock`、调用 `IOSleep`、执行 I2C I/O 或 `IOWorkLoop::runAction`。
-- 每个 `DisplayContext` 采用引用计数管理；`scheduleContextCall` 在入队前 `retain`，worker 退出或 `thread_call_cancel` 成功时 `release`；监听 `gIOTerminatedNotification` 干净释放拔出设备，避免 UAF 与泄漏。
+- `DisplayContext` 采用最多 8 个静态槽位复用模型（每个约 1.5KB）：监听 `gIOTerminatedNotification` 停用槽位、递增 `generation` 并释放持有的 IOKit 对象，但不在 worker 回调内调用 `thread_call_free`；所有 worker 均通过 `acquireContextLease()` 持有局部 `IOService*` 引用与 `inFlight` 租约，直到 `inFlight == 0` 槽位才可被新设备复用。
 
 ## Fail-safe
 

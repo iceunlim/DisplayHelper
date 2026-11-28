@@ -1,16 +1,27 @@
 # Changelog
 
+## 0.3.1 — 2026-11-28
+
+- **SDR↔HDR / 显示模式切换亮度自动同步**：修复开机锁屏（SDR）进入桌面切入 HDR 后系统面板仍停在旧亮度的问题——忽略 CoreBrightness 登录时的同值回写，在 `IODisplay::doUpdate` 后执行 2.5s 去抖两阶段拆分补读（失败时最多有界重试 2 次覆盖慢切换显示器），并通过 `updateBrightnessValue` 原地刷新面板。
+- **按 VCP `0x62` 能力门控音频注入**：读取 `0x62` 失败时不再用默认值创建无效音量滑条，标记 `DisplayHelperAudioDiag = "no-ddc-volume"` 并交给有界补扫重试。
+- **收紧两阶段拆读回退条件**：仅在 `startIO` 明确返回 `kIOReturnUnsupported` 时才降级到单事务读，避免普通未就绪/解码失败触发 46ms 持锁；修正 `DisplayHelperDdcLockUs` 计时起点为持锁后、释放前，准确反映实际持锁耗时。
+- **多 I2C 总线探测限流**：探测未验证成功时 30 秒内不重复全量遍历总线，且 `ddcWrite` 成功后即标记总线可用。
+- **静态槽位复用替代 worker 内自释放**：拔出显示器时停用上下文并释放 IOKit 对象，槽位留待复用，不再在 worker 回调中调用 `thread_call_free`。
+- **代码清理与体验优化**：移除不触发的 `AppleGFXHDAEngine::start` hook；`-dhtrace` 日志改为滑动窗口并停止记录常规滑条写入；音量（`0x62`）与静音（`0x8D`）写入完全解耦；单屏兜底引擎计数排除已有原生音量控件的引擎；热路径 `updateHook` 缓存已识别上下文避免重复拷贝校验 EDID。
+- **新增拓扑采集脚本**：提供 `tools/collect-topology.sh` 用于跨机型测试与 GitHub Issue 拓扑采集。
+- **文档修订**：更新 `docs/PRD.md`（补充里程碑进度、Hackintosh 兼容性矩阵、休眠唤醒需求、键盘亮度键说明与实测范围）及 `README.md` / `docs/ARCHITECTURE.md` / `docs/LIMITATIONS.md`。
+
 ## 0.3.0 — 2026-11-28
 
-- **多屏架构重构（Per-Display `DisplayContext`）**：彻底清除所有单屏全局变量；每个外接 `AppleDisplay` 拥有独立的锁、DDC 写入/读取队列、缓存、诊断日志与引用计数生命周期。
+- **多屏架构重构（Per-Display `DisplayContext`）**：彻底清除所有单屏全局变量；每个外接 `AppleDisplay` 拥有独立的锁、DDC 写入/读取队列、缓存与诊断日志。
 - **移除硬编码白名单**：删除 `Target.hpp`，默认自动发现所有外接 `AppleDisplay`（跳过内屏及已有原生亮度控制的显示器），无需针对具体显示器修改源码。
 - **多 I2C 总线遍历**：支持单个 `IOFramebuffer` 下存在多个 `IOFramebufferI2CInterface` 时自动探测并缓存有效总线。
 - **多屏与同款屏硬件拓扑音频配对（`TopologyMatcher.hpp`）**：
-  - 第一层：`IOFramebuffer` `audio-selector` ↔ `AppleGFXHDAAudioSelectorControl*` `IOAudioControlValue` 精确 1:1 匹配（可区分同款且序列号全 0 的显示器）；
+  - 第一层：`IOFramebuffer` `audio-selector` ↔ `AppleGFXHDAAudioSelectorControl*` `IOAudioControlValue` 精确 1:1 匹配；
   - 第二层：`IOAudioEngineGlobalUniqueID` `{Vendor-Product-Serial}` + 端口索引消歧；
   - 第三层：单屏兜底；多屏歧义时安全降级（`ambiguous-topology`），绝不误绑。
 - **热插拔生命周期**：新增 `AppleDisplay` 与 `IOAudioEngine` 的 `gIOTerminatedNotification` 清理；非 DDC 设备探测失败后不再污染 `IODisplayParameters`。
-- **宿主机多屏仿真单测**：新增 `topology-test`，覆盖单屏、双不同屏、双同款全 0 序列号屏与歧义降级场景。
+- **新增纯逻辑单元测试**：新增 `topology-test`，覆盖单屏、双不同屏、双同款全 0 序列号屏与歧义降级匹配逻辑。
 
 ## 0.2.0 — 2026-11-28
 
