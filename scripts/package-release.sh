@@ -7,6 +7,17 @@ DRIVER="$ROOT/DisplayHelper/driver"
 DIST="$ROOT/dist"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DRIVER/Info.plist")"
+BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DRIVER/Info.plist")"
+if [ "$VERSION" != "$BUNDLE_VERSION" ]; then
+  printf 'Version mismatch: CFBundleShortVersionString=%s != CFBundleVersion=%s\n' \
+    "$VERSION" "$BUNDLE_VERSION" >&2
+  exit 1
+fi
+if ! grep -Fq -- "-DMODULE_VERSION=${VERSION}" "$DRIVER/build.sh"; then
+  printf 'Version mismatch: Info.plist=%s not found in build.sh (-DMODULE_VERSION)\n' \
+    "$VERSION" >&2
+  exit 1
+fi
 
 "$DRIVER/build.sh" Release
 "$DRIVER/build.sh" Debug
