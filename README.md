@@ -1,61 +1,65 @@
 # DisplayHelper
 
-DisplayHelper 是一个面向 Hackintosh（x86_64 + OpenCore + Lilu）的纯内核态外接显示器原生亮度与音量驱动，通过 DDC/CI 为外接显示器还原 macOS 原生亮度、音量、静音与重启恢复体验，不依赖任何用户态 App、LaunchAgent 或守护进程。
+English | [简体中文](README_zh.md)
 
-## 特性
+**DisplayHelper** is a pure kernel-mode Lilu kext for **x86_64 Hackintosh (OpenCore)** that brings native macOS brightness, volume, and mute control to external displays over **DDC/CI** — with **zero user-space apps, LaunchAgents, or background daemons**.
 
-- **开箱即用、零必填参数**：默认自动发现所有外接 `AppleDisplay`，按硬件实际 DDC/CI 能力启用亮度与音量，无需维护 EDID 白名单或修改源码。
-- **原生亮度体验**：控制中心、系统设置亮度滑条、OSD 同步、HDR 开启/关闭自动让位与接管（原生亮度存在时自动跳过，消失时自动接管）。
-- **原生音量与静音**：支持外接显示器 HDA 音频引擎，仅在确认显示器支持 VCP `0x62` 时注入控件（不给无扬声器显示器生成无效滑条）；自动适配 MCCS `0x8D` 静音语义（`1/2`、`0/1` 及不支持 `0x8D` 时的 `0x62=0` 降级）。
-- **多屏架构就绪**：每台显示器独立 `DisplayContext`（静态槽位复用、独立锁与写入合并队列、多 I2C 总线探测限流）；音频采用三层拓扑配对（`audio-selector` → `GlobalUniqueID` EDID 指纹+端口索引 → 单屏兜底），多屏歧义时安全跳过、绝不误绑。
-- **热插拔与信号源切换自动恢复**：借助 `CapabilityCache` 与 `registerService()` 前置注入，已识别显示器在 DP 物理插拔或 OSD 切换输入源后无需 `killall` 即可自动恢复原生亮度条、音量条与键盘音量键。
-- **两阶段拆分 DDC 读**：将 40ms 显示器回复等待移出 `IOFramebuffer::fbLock`，RX 6900 XT + RV300 Pro Max 稳态实测单次持锁 **3.2–3.5ms**（此前单事务约 46–47ms），仅在驱动不支持纯读事务时回退。
-- **安全设计**：Safe Mode（`-x`）与 `-dhoff` 强制 no-op；SIP 保持 enabled；所有初始化失败自动退回 passive，不阻塞启动。
+## Features
 
-## 兼容性与验证状态
+- **Zero Configuration Out of the Box**: Automatically discovers external `AppleDisplay` instances and enables brightness/volume based on real hardware DDC/CI capabilities — no EDID whitelists or source edits required.
+- **Native macOS Brightness**: Works seamlessly with Control Center, System Settings brightness slider, native OSD, and keyboard brightness keys. Automatically yields when native brightness is already present (e.g., built-in or HDR-native) and takes over when it disappears.
+- **Native Volume & Mute**: Supports external display HDA audio engines and injects controls only when VCP `0x62` is confirmed (never creates phantom sliders for speakerless monitors). Automatically adapts to MCCS `0x8D` mute semantics (`1/2`, `0/1`, or `0x62=0` fallback).
+- **Multi-Monitor Ready Architecture**: Independent `DisplayContext` per display (static slot reuse, isolated locks, coalesced write queue, rate-limited multi-I2C bus probing). Audio pairing uses a 3-tier topology matcher (`audio-selector` → `GlobalUniqueID` EDID fingerprint + port index → single-display fallback) and safely skips ambiguous topologies.
+- **Hot-Plug & Input Source Recovery**: Using `CapabilityCache` and non-blocking pre-`registerService()` injection, recognized displays automatically restore native brightness sliders, volume sliders, and media keys after DP hot-plug or OSD input switching without `killall`.
+- **Two-Phase Split DDC Read**: Moves the 40ms monitor reply wait outside `IOFramebuffer::fbLock`, reducing steady-state lock hold time to **3.2–3.5ms** on RX 6900 XT + RV300 Pro Max (down from ~46–47ms), falling back only if the driver rejects read-only transactions.
+- **Fail-Safe by Design**: Forces no-op in Safe Mode (`-x`) and with `-dhoff`; keeps SIP enabled; gracefully falls back to passive mode on any initialization failure without blocking boot.
 
-当前版本：**0.4.4**（支持 macOS Ventura – Tahoe / x86_64，不支持 Apple Silicon）
+## Compatibility & Verification Status
 
-- **已真机单屏验证**：macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max**（DP，两阶段拆读稳态 3.2–3.5ms，第一层 `selector` 匹配，开机 SDR→HDR 自动同步，**DP 热插拔与 OSD 输入源切换免 `killall` 自动恢复**）。
-- **待实测项**：
-  - 其他品牌/型号单屏及 HDMI / USB-C 接口；
-  - 多屏 / 同款多屏真实硬件环境（当前纯逻辑单元测试覆盖 DDC 编解码、启动策略与拓扑匹配算法，真实多屏硬件待社区补充）；
-  - Intel 核显 / NVIDIA / MST 菊花链。
+Current version: **0.4.4** (supports **macOS Ventura – Tahoe** on **x86_64**; Apple Silicon is not supported)
 
-欢迎使用 `tools/collect-topology.sh` 采集你的显示与音频拓扑并在 Issue 中反馈，帮助完善多屏与多显卡适配。
+- **Verified on Real Hardware (Single Display)**: macOS 26.7.3 / OpenCore + Lilu 1.7.2 / **AMD RX 6900 XT** / **RV300 Pro Max** (DisplayPort, two-phase split read steady-state 3.2–3.5ms, Tier 1 `selector` audio match, boot SDR→HDR auto-sync, **hot-plug and OSD input-switch recovery without `killall`**).
+- **Pending Community Testing**:
+  - Other monitor brands/models, HDMI, and USB-C connections;
+  - Multi-display and identical-model multi-display setups (unit tests cover DDC codec, startup policy, and topology matching; real multi-GPU/multi-monitor reports welcome);
+  - Intel iGPU / NVIDIA / MST daisy-chaining.
 
-## 快速开始
+Feel free to run `tools/collect-topology.sh` and attach the output in an Issue to help expand multi-display and multi-GPU coverage.
 
-### 1. 获取源码和构建依赖
+## Quick Start
+
+### 1. Download Release or Build from Source
+
+You can download prebuilt `DisplayHelper.kext` archives directly from [GitHub Releases](https://github.com/iceunlim/DisplayHelper/releases), or build from source:
 
 ```bash
-git clone <your-repo-url> DisplayHelper
+git clone https://github.com/iceunlim/DisplayHelper.git
 cd DisplayHelper
 
 ./scripts/fetch-vendor.sh
 ```
 
-`vendor/` 是构建依赖（MacKernelSDK 头文件和 Lilu 的 `plugin_start.cpp`），不会提交到仓库。
+`vendor/` holds build dependencies (MacKernelSDK headers and Lilu's `plugin_start.cpp`) and is not committed to the repository.
 
-### 2. 构建
+### 2. Build
 
 ```bash
 cd DisplayHelper/driver
 ./build.sh Release
 ```
 
-产物：`DisplayHelper/driver/build/Release/DisplayHelper.kext`。
+Output: `DisplayHelper/driver/build/Release/DisplayHelper.kext`.
 
-构建过程会同时运行宿主机纯逻辑单元测试：
-- `ddc-test`：DDC/CI 编解码、非连续 VCP、`0x8D` 三种静音模式
-- `safety-test`：默认启用与 Safe Mode / 独立关闭策略
-- `topology-test`：单屏、多不同屏、多同款屏（含全 0 序列号）与歧义降级拓扑配对逻辑
-- `capability-test`：按 `(EDID + 物理端口)` 隔离的跨热插拔能力与数值缓存
-- `state-test`：亮度状态机与去抖逻辑（回写过滤、前置注入去抖、SDR↔HDR 切换）
+The build script also runs all host-side pure-logic unit tests:
+- `ddc-test`: DDC/CI encoding/decoding, non-continuous VCP, and three `0x8D` mute modes
+- `safety-test`: Default enablement, Safe Mode, and per-subsystem disable policies
+- `topology-test`: Single, multi-distinct, identical-model (zero-serial), and ambiguous topology matching
+- `capability-test`: `(EDID + physical port)` isolated hot-plug capability and value cache
+- `state-test`: Brightness state machine and debouncing (echo filtering, pre-register debounce, SDR↔HDR transitions)
 
-### 3. 安装到 OpenCore
+### 3. Install in OpenCore
 
-把 `DisplayHelper.kext` 放入 `EFI/OC/Kexts/DisplayHelper.kext`，在 `config.plist` 的 `Kernel → Add` 中加入并放在 **Lilu 之后**：
+Copy `DisplayHelper.kext` into `EFI/OC/Kexts/DisplayHelper.kext` and add it to `Kernel → Add` in `config.plist` **after Lilu**:
 
 ```xml
 <dict>
@@ -78,35 +82,35 @@ cd DisplayHelper/driver
 </dict>
 ```
 
-### 4. 可选参数（日常无需填写）
+### 4. Optional Boot Arguments (Not Needed for Daily Use)
 
-驱动默认启用亮度与音量，日常使用不需要配置任何 boot-arg。仅在排障或逃生时使用：
+Both brightness and audio are enabled by default. Use these only for troubleshooting or recovery:
 
-| 参数 | 作用 |
+| Boot Arg | Effect |
 |---|---|
-| `-dhoff` | 完全禁用插件（Lilu 标准逃生开关） |
-| `-dhnobrightness` | 仅关闭亮度注入，保留音量 |
-| `-dhnoaudio` | 仅关闭音频注入，保留亮度 |
-| `-dhtrace` | 在 IORegistry 输出 Per-Display 诊断属性（排障用） |
-| `-dhbeta` | 在高于 `KernelVersion::Tahoe` 的新 macOS 版本上强制启用 |
-| `-x` | Safe Mode 下强制 no-op |
+| `-dhoff` | Completely disable the kext (standard Lilu kill-switch) |
+| `-dhnobrightness` | Disable brightness injection only; keep audio |
+| `-dhnoaudio` | Disable audio injection only; keep brightness |
+| `-dhtrace` | Publish per-display diagnostic properties in IORegistry |
+| `-dhbeta` | Force enable on macOS versions newer than `KernelVersion::Tahoe` |
+| `-x` | Force no-op in Safe Mode |
 
-## 验证与问题反馈
+## Troubleshooting & Feedback
 
 ```bash
 ./tools/collect-topology.sh
 ```
 
-将输出的拓扑与诊断信息（含 `DisplayHelper*` 与 `ddcprobe` 结果）附在 Issue 中即可快速定位多屏或跨显卡问题。
+Attach the generated topology and diagnostic report (including `DisplayHelper*` properties and `ddcprobe` output) to an Issue for quick diagnosis.
 
-## 文档
+## Documentation
 
-- [docs/INSTALL.md](docs/INSTALL.md)：安装与排障指南
-- [docs/TESTING.md](docs/TESTING.md)：单元测试、多屏 DDC 探测与真机验收清单
-- [docs/PRD.md](docs/PRD.md)：产品定位、兼容性矩阵、需求与里程碑进度
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：内核架构与并发模型
-- [docs/LIMITATIONS.md](docs/LIMITATIONS.md)：已知边界与说明
+- [docs/INSTALL.md](docs/INSTALL.md): Installation and troubleshooting guide
+- [docs/TESTING.md](docs/TESTING.md): Unit tests, multi-display DDC probing, and hardware checklist
+- [docs/PRD.md](docs/PRD.md): Product scope, compatibility matrix, requirements, and milestones
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Kernel architecture and concurrency model
+- [docs/LIMITATIONS.md](docs/LIMITATIONS.md): Known boundaries and limitations
 
 ## License
 
-MIT。见 [LICENSE](LICENSE)。
+MIT. See [LICENSE](LICENSE).
